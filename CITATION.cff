@@ -17,23 +17,10 @@ authors:
     given-names: Zhengqing
   - family-names: Zhang
     given-names: Siqi
-  - family-names: Zou
-    given-names: Henry Peng
-  - family-names: Yan
-    given-names: Zhiling
-  - family-names: Zhang
-    given-names: Yuxuan
-  - family-names: Ye
-    given-names: Yanfang
-  - family-names: Yu
-    given-names: "Philip S."
   - family-names: Sun
     given-names: Lichao
 repository-code: "https://github.com/OpenLAIR/dr-claw"
 url: "https://openlair.github.io/dr-claw/"
-license:
-  - GPL-3.0-or-later
-  - AGPL-3.0-or-later
 preferred-citation:
   type: conference-paper
   title: "Dr. Claw: An AI Scientist Workspace for Vibe Research"
