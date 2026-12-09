@@ -42,7 +42,7 @@ import pty from 'node-pty';
 import fetch from 'node-fetch';
 import mime from 'mime-types';
 
-import { getProjects, getTrashedProjects, getSessions, getSessionMessages, renameProject, renameSession, deleteSession, deleteProject, restoreProject, deleteTrashedProject, addProjectManually, extractProjectDirectory, clearProjectDirectoryCache } from './projects.js';
+import { getProjects, getTrashedProjects, getSessions, getSessionMessages, renameProject, renameSession, deleteSession, deleteProject, restoreProject, deleteTrashedProject, addProjectManually, extractProjectDirectory, resolveClaudeProjectDirs, clearProjectDirectoryCache, projectsEvents, warmClaudeProjectIndex, flushClaudeCwdCache, searchSessionContent } from './projects.js';
 import { getProjectTokenUsageSummary } from './project-token-usage.js';
 import { queryClaudeSDK, abortClaudeSDKSession, isClaudeSDKSessionActive, getClaudeSDKSessionStartTime, getActiveClaudeSDKSessions, resolveToolApproval } from './claude-sdk.js';
 import { spawnCursor, abortCursorSession, isCursorSessionActive, getCursorSessionStartTime, getActiveCursorSessions } from './cursor-cli.js';
@@ -64,19 +64,24 @@ import settingsRoutes from './routes/settings.js';
 import agentRoutes from './routes/agent.js';
 import projectsRoutes, { WORKSPACES_ROOT, getWorkspacesRoot, validateWorkspacePath } from './routes/projects.js';
 import cliAuthRoutes from './routes/cli-auth.js';
+import subscriptionUsageRoutes from './routes/subscription-usage.js';
 import userRoutes from './routes/user.js';
 import codexRoutes from './routes/codex.js';
 import skillsRoutes from './routes/skills.js';
+import modelsRoutes from './routes/models.js';
 import telemetryRoutes from './routes/telemetry.js';
 import computeRoutes from './routes/compute.js';
-import newsRoutes from './routes/news.js';
+import newsRoutes, { exposeNewsDataDirToAgents } from './routes/news.js';
 import autoResearchRoutes from './routes/auto-research.js';
 import referencesRoutes from './routes/references.js';
+import quickQaRoutes from './routes/quick-qa.js';
 import { initializeDatabase, sessionDb, tagDb } from './database/db.js';
+import { migrateUserSkillsOutOfBundle } from './utils/skillRoots.js';
 import { validateApiKey, authenticateToken, authenticateWebSocket } from './middleware/auth.js';
 import { IS_PLATFORM } from './constants/config.js';
 import { enqueueTelemetryEvent } from './telemetry.js';
 import { resolveCursorCliCommand, isCursorLoginCommand, isGeminiLoginCommand, normalizeCursorLoginCommand } from './utils/cursorCommand.js';
+import { buildCodexCliEnv, codexCommandForShell } from './utils/codexCli.js';
 import { getGeminiApiKeyForUser, withGeminiApiKeyEnv } from './utils/geminiApiKey.js';
 import {
     DEFAULT_BACKEND_PORT,
@@ -87,6 +92,7 @@ import {
     setRuntimePortSync,
 } from './utils/runtimePorts.js';
 import { buildCodexTokenUsageFromJsonl } from './utils/sessionTokenUsage.js';
+import { getFileTree } from './utils/fileTree.js';
 import { getNanoDrClawSessionsRoot } from './nanoSessionPaths.js';
 
 // File system watchers for provider project/session folders
@@ -114,9 +120,14 @@ let isGetProjectsRunning = false; // Flag to prevent reentrant calls
 let hasPendingProjectsUpdate = false;
 let lastWatcherEvent = null;
 let lastProjectsUpdateSignature = '';
+// Assigned by setupProjectsWatcher(); lets background discovery passes reuse the
+// same debounced broadcast instead of pushing their own project snapshots.
+let scheduleProjectsBroadcast = null;
 
 function shouldProcessProjectsWatcherEvent(eventType, filePath, provider) {
-    if (eventType === 'addDir' || eventType === 'unlinkDir') {
+    // 'discovery' is synthetic: emitted by background project discovery rather
+    // than by chokidar, so there is no file path to filter on.
+    if (eventType === 'addDir' || eventType === 'unlinkDir' || eventType === 'discovery') {
         return true;
     }
 
@@ -203,23 +214,25 @@ async function setupProjectsWatcher() {
 
                 // Get updated projects list
                 const updatedProjects = await getProjects();
-                const updateSignature = JSON.stringify(updatedProjects);
+
+                // Serialize once and reuse it as the change signature. The
+                // project list can be megabytes, so stringifying it twice per
+                // watcher event was pure GC pressure on the main thread.
+                const projectsJson = JSON.stringify(updatedProjects);
 
                 // Skip broadcasting identical snapshots
-                if (updateSignature === lastProjectsUpdateSignature) {
+                if (projectsJson === lastProjectsUpdateSignature) {
                     return;
                 }
-                lastProjectsUpdateSignature = updateSignature;
+                lastProjectsUpdateSignature = projectsJson;
 
                 // Notify all connected clients about the project changes
-                const updateMessage = JSON.stringify({
-                    type: 'projects_updated',
-                    projects: updatedProjects,
-                    timestamp: new Date().toISOString(),
-                    changeType: eventType,
-                    changedFile: path.relative(rootPath, filePath),
-                    watchProvider: provider
-                });
+                const updateMessage = '{"type":"projects_updated","projects":' + projectsJson
+                    + ',"timestamp":' + JSON.stringify(new Date().toISOString())
+                    + ',"changeType":' + JSON.stringify(eventType ?? null)
+                    + ',"changedFile":' + JSON.stringify(rootPath && filePath ? path.relative(rootPath, filePath) : null)
+                    + ',"watchProvider":' + JSON.stringify(provider ?? null)
+                    + '}';
 
                 connectedClients.forEach(client => {
                     if (client.readyState === WebSocket.OPEN) {
@@ -239,6 +252,8 @@ async function setupProjectsWatcher() {
             }
         }, WATCHER_DEBOUNCE_MS);
     };
+
+    scheduleProjectsBroadcast = debouncedUpdate;
 
     for (const { provider, rootPath } of PROVIDER_WATCH_PATHS) {
         try {
@@ -283,6 +298,8 @@ async function setupProjectsWatcher() {
     }
 }
 
+
+exposeNewsDataDirToAgents();
 
 const app = express();
 const server = http.createServer(app);
@@ -507,6 +524,9 @@ app.use('/api/settings', authenticateToken, settingsRoutes);
 // CLI Authentication API Routes (protected)
 app.use('/api/cli', authenticateToken, cliAuthRoutes);
 
+// Remaining plan usage per connected agent account (protected)
+app.use('/api/subscription-usage', authenticateToken, subscriptionUsageRoutes);
+
 // User API Routes (protected)
 app.use('/api/user', authenticateToken, userRoutes);
 
@@ -515,6 +535,9 @@ app.use('/api/codex', authenticateToken, codexRoutes);
 
 // Skills API Routes (protected)
 app.use('/api/skills', authenticateToken, skillsRoutes);
+
+// Harness model discovery Routes (protected)
+app.use('/api/models', authenticateToken, modelsRoutes);
 
 // Telemetry API Routes (protected)
 app.use('/api/telemetry', authenticateToken, telemetryRoutes);
@@ -530,6 +553,8 @@ app.use('/api/auto-research', authenticateToken, autoResearchRoutes);
 
 // References (literature library) API Routes (protected)
 app.use('/api/references', authenticateToken, referencesRoutes);
+
+app.use('/api/quick-qa', authenticateToken, quickQaRoutes);
 
 // Agent API Routes (uses API key authentication)
 app.use('/api/agent', agentRoutes);
@@ -797,6 +822,34 @@ app.post('/api/projects/token-usage-summary', authenticateToken, async (req, res
     } catch (error) {
         console.error('Error building project token usage summary:', error);
         res.status(500).json({ error: 'Failed to build project token usage summary' });
+    }
+});
+
+// Search the text of every session's messages (titles are matched client-side).
+app.get('/api/sessions/search', authenticateToken, async (req, res) => {
+    const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (query.length < 2) {
+        return res.status(400).json({ error: 'Query must be at least 2 characters' });
+    }
+
+    // Stop reading transcripts once the client has given up on this query.
+    const controller = new AbortController();
+    res.on('close', () => controller.abort());
+
+    try {
+        const result = await searchSessionContent(query, {
+            limit: req.query.limit,
+            userId: req.user?.id,
+            signal: controller.signal,
+        });
+        if (!res.headersSent && !controller.signal.aborted) {
+            res.json(result);
+        }
+    } catch (error) {
+        console.error('[ERROR] Session content search failed:', error.message);
+        if (!res.headersSent) {
+            res.status(500).json({ error: 'Session search failed' });
+        }
     }
 });
 
@@ -2028,18 +2081,18 @@ function handleShellConnection(ws) {
                             }
                         }
                     } else if (provider === 'codex') {
-                        // Use codex command
+                        const codexCommand = codexCommandForShell(process.env, os.platform());
                         if (os.platform() === 'win32') {
                             if (hasSession && sessionId) {
-                                shellCommand = `Set-Location -Path "${projectPath}"; codex resume ${sessionId}; if ($LASTEXITCODE -ne 0) { codex }`;
+                                shellCommand = `Set-Location -Path "${projectPath}"; ${codexCommand} resume ${sessionId}; if ($LASTEXITCODE -ne 0) { ${codexCommand} }`;
                             } else {
-                                shellCommand = `Set-Location -Path "${projectPath}"; codex`;
+                                shellCommand = `Set-Location -Path "${projectPath}"; ${codexCommand}`;
                             }
                         } else {
                             if (hasSession && sessionId) {
-                                shellCommand = `cd "${projectPath}" && codex resume ${sessionId} || codex`;
+                                shellCommand = `cd "${projectPath}" && ${codexCommand} resume ${sessionId} || ${codexCommand}`;
                             } else {
-                                shellCommand = `cd "${projectPath}" && codex`;
+                                shellCommand = `cd "${projectPath}" && ${codexCommand}`;
                             }
                         }
                     } else if (provider === 'gemini') {
@@ -2109,7 +2162,9 @@ function handleShellConnection(ws) {
                         cols: termCols,
                         rows: termRows,
                         cwd: spawnCwd,
-                        env: buildEmbeddedShellEnv(process.env)
+                        env: provider === 'codex'
+                            ? buildEmbeddedShellEnv(buildCodexCliEnv(process.env))
+                            : buildEmbeddedShellEnv(process.env)
                     });
 
                     console.log('🟢 Shell process started with PTY, PID:', shellProcess.pid);
@@ -2829,29 +2884,31 @@ app.get('/api/projects/:projectName/sessions/:sessionId/token-usage', authentica
       return res.status(500).json({ error: 'Failed to determine project path' });
     }
 
-    // Construct the JSONL file path
-    // Claude stores session files in ~/.claude/projects/[encoded-project-path]/[session-id].jsonl
-    // The encoding replaces /, spaces, ~, and _ with -
-    const encodedPath = projectPath.replace(/[\\/:\s~_]/g, '-');
-    const projectDir = path.join(homeDir, '.claude', 'projects', encodedPath);
+    // Locate the session JSONL among the CLI session directories for this project
+    const projectDirs = await resolveClaudeProjectDirs(projectName, projectPath, { sessionId: safeSessionId });
 
-    const jsonlPath = path.join(projectDir, `${safeSessionId}.jsonl`);
+    let fileContent = null;
+    for (const projectDir of projectDirs) {
+      const jsonlPath = path.join(projectDir, `${safeSessionId}.jsonl`);
 
-    // Constrain to projectDir
-    const rel = path.relative(path.resolve(projectDir), path.resolve(jsonlPath));
-    if (rel.startsWith('..') || path.isAbsolute(rel)) {
-      return res.status(400).json({ error: 'Invalid path' });
+      // Constrain to projectDir
+      const rel = path.relative(path.resolve(projectDir), path.resolve(jsonlPath));
+      if (rel.startsWith('..') || path.isAbsolute(rel)) {
+        return res.status(400).json({ error: 'Invalid path' });
+      }
+
+      try {
+        fileContent = await fsPromises.readFile(jsonlPath, 'utf8');
+        break;
+      } catch (error) {
+        if (error.code !== 'ENOENT') {
+          throw error; // Re-throw other errors to be caught by outer try-catch
+        }
+      }
     }
 
-    // Read and parse the JSONL file
-    let fileContent;
-    try {
-      fileContent = await fsPromises.readFile(jsonlPath, 'utf8');
-    } catch (error) {
-      if (error.code === 'ENOENT') {
-        return res.status(404).json({ error: 'Session file not found', path: jsonlPath });
-      }
-      throw error; // Re-throw other errors to be caught by outer try-catch
+    if (fileContent === null) {
+      return res.status(404).json({ error: 'Session file not found' });
     }
     const lines = fileContent.trim().split('\n');
 
@@ -2885,6 +2942,14 @@ app.get('/api/projects/:projectName/sessions/:sessionId/token-usage', authentica
 
     // Determine context window from model name
     const MODEL_CONTEXT_WINDOWS = {
+      'claude-fable-5-2':    1000000,
+      'claude-fable-5-1[1m]': 1000000,
+      'claude-fable-5-1':    1000000,
+      'claude-fable-5[1m]':  1000000,
+      'claude-fable-5':      200000,
+      'claude-opus-5':       1000000,
+      'claude-opus-4-8':     200000,
+      'claude-opus-4-7':     200000,
       'claude-opus-4-6':     200000,
       'claude-opus-4-20250918': 200000,
       'claude-sonnet-4-6':   200000,
@@ -2909,6 +2974,10 @@ app.get('/api/projects/:projectName/sessions/:sessionId/token-usage', authentica
     } else if (modelName) {
       // Try exact match first, then prefix match
       contextWindow = MODEL_CONTEXT_WINDOWS[modelName];
+      if (!contextWindow && modelName.endsWith('[1m]')) {
+        // Any `[1m]` alias the CLI serves (e.g. `opus[1m]`) is a 1M-context variant.
+        contextWindow = 1000000;
+      }
       if (!contextWindow) {
         const prefix = Object.keys(MODEL_CONTEXT_WINDOWS).find(k => modelName.startsWith(k));
         contextWindow = prefix ? MODEL_CONTEXT_WINDOWS[prefix] : 200000;
@@ -2960,14 +3029,23 @@ app.get('*', (req, res) => {
   }
 });
 
-// Helper function to convert permissions to rwx format
-function permToRwx(perm) {
-    const r = perm & 4 ? 'r' : '-';
-    const w = perm & 2 ? 'w' : '-';
-    const x = perm & 1 ? 'x' : '-';
-    return r + w + x;
-}
+// Global error handler — final safety net for synchronous throws, body-parser
+// failures (e.g. malformed JSON), and errors forwarded via next(err). Returns a
+// consistent JSON shape and never leaks stack traces to clients. Declared with the
+// 4-arg signature Express requires to recognize error-handling middleware.
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  console.error('[ERROR] Unhandled request error:', err);
+  if (res.headersSent) {
+    return next(err);
+  }
+  const status = err.status || err.statusCode || 500;
+  res.status(status).json({
+    error: status >= 400 && status < 500 ? 'Bad request' : 'Internal server error',
+  });
+});
 
+// Helper function to convert permissions to rwx format
 async function findAllFilesInProject(projectRoot, fileName, maxDepth = 10) {
     const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build']);
     const results = [];
@@ -3072,96 +3150,6 @@ async function resolveProjectFilePath(projectRoot, inputPath) {
     return { resolved: direct };
 }
 
-async function getFileTree(dirPath, maxDepth = 3, currentDepth = 0, showHidden = true, isBrowsing = false) {
-    // Using fsPromises from import
-    const items = [];
-
-    try {
-        const entries = await fsPromises.readdir(dirPath, { withFileTypes: true });
-
-        for (const entry of entries) {
-            // Debug: log all entries including hidden files
-            if (!showHidden && entry.name.startsWith('.')) continue;
-
-            // Skip heavy build directories and VCS directories unless we are browsing
-            if (!isBrowsing && (
-                entry.name === 'node_modules' ||
-                entry.name === 'dist' ||
-                entry.name === 'build' ||
-                entry.name === '.git' ||
-                entry.name === '.svn' ||
-                entry.name === '.hg'
-            )) continue;
-
-            const itemPath = path.join(dirPath, entry.name);
-            let isDirectory = entry.isDirectory();
-
-            // Resolve symlinked directories (e.g. .claude/skills/*) as directories.
-            if (!isDirectory && entry.isSymbolicLink()) {
-                try {
-                    const targetStats = await fsPromises.stat(itemPath);
-                    isDirectory = targetStats.isDirectory();
-                } catch (_) {
-                    // Broken symlink or inaccessible target; keep as file.
-                }
-            }
-
-            const item = {
-                name: entry.name,
-                path: itemPath,
-                type: isDirectory ? 'directory' : 'file'
-            };
-
-            // Get file stats for additional metadata
-            try {
-                const stats = await fsPromises.stat(itemPath);
-                item.size = stats.size;
-                item.modified = stats.mtime.toISOString();
-
-                // Convert permissions to rwx format
-                const mode = stats.mode;
-                const ownerPerm = (mode >> 6) & 7;
-                const groupPerm = (mode >> 3) & 7;
-                const otherPerm = mode & 7;
-                item.permissions = ((mode >> 6) & 7).toString() + ((mode >> 3) & 7).toString() + (mode & 7).toString();
-                item.permissionsRwx = permToRwx(ownerPerm) + permToRwx(groupPerm) + permToRwx(otherPerm);
-            } catch (statError) {
-                // If stat fails, provide default values
-                item.size = 0;
-                item.modified = null;
-                item.permissions = '000';
-                item.permissionsRwx = '---------';
-            }
-
-            if (isDirectory && currentDepth < maxDepth) {
-                // Recursively get subdirectories but limit depth
-                try {
-                    // Check if we can access the directory before trying to read it
-                    await fsPromises.access(item.path, fs.constants.R_OK);
-                    item.children = await getFileTree(item.path, maxDepth, currentDepth + 1, showHidden);
-                } catch (e) {
-                    // Silently skip directories we can't access (permission denied, etc.)
-                    item.children = [];
-                }
-            }
-
-            items.push(item);
-        }
-    } catch (error) {
-        // Only log non-permission errors to avoid spam
-        if (error.code !== 'EACCES' && error.code !== 'EPERM') {
-            console.error('Error reading directory:', error);
-        }
-    }
-
-    return items.sort((a, b) => {
-        if (a.type !== b.type) {
-            return a.type === 'directory' ? -1 : 1;
-        }
-        return a.name.localeCompare(b.name);
-    });
-}
-
 const REQUESTED_PORT = parsePortNumber(process.env.PORT, DEFAULT_BACKEND_PORT);
 const REQUESTED_VITE_PORT = parsePortNumber(process.env.VITE_PORT, DEFAULT_FRONTEND_PORT);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -3174,6 +3162,14 @@ async function startServer() {
     try {
         // Initialize authentication database
         await initializeDatabase();
+
+        // Move skills the user added to the bundled skills/ directory (which is
+        // replaced on app updates) into the user skills directory.
+        try {
+            await migrateUserSkillsOutOfBundle();
+        } catch (error) {
+            console.warn('[skills] User skill migration failed:', error.message);
+        }
 
         // Check if running in production mode (dist folder exists)
         const distIndexPath = path.join(__dirname, '../dist/index.html');
@@ -3226,10 +3222,57 @@ async function startServer() {
 
         // Start watching the projects folder for changes
         await setupProjectsWatcher();
+
+        // Background discovery (e.g. the Codex session scan) runs off the request
+        // path, so it publishes its results through this event instead.
+        projectsEvents.on('projects-changed', (detail) => {
+            scheduleProjectsBroadcast?.('discovery', null, detail?.reason || 'discovery', null);
+        });
+
+        // Index Claude transcript directories now, off the request path, so the
+        // first session the UI opens after a launch does not wait for it.
+        void warmClaudeProjectIndex();
     } catch (error) {
         console.error('[ERROR] Failed to start server:', error);
         process.exit(1);
     }
 }
+
+// Graceful shutdown — clean up PTY (terminal) sessions, WebSocket connections and the
+// HTTP server on SIGTERM/SIGINT (e.g. when the Electron shell quits or a deploy restarts
+// the process) so in-flight work and SQLite WAL writes are flushed cleanly instead of the
+// process being hard-killed. A force-exit timer guarantees we never hang on shutdown.
+let shuttingDown = false;
+function gracefulShutdown(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`\n${c.info('[INFO]')} Received ${signal}, shutting down gracefully...`);
+
+    // Backstop: force-exit if graceful close stalls. Unref'd so it can't keep us alive.
+    setTimeout(() => process.exit(0), 3000).unref();
+
+    // Kill active PTY sessions.
+    for (const session of ptySessionsMap.values()) {
+        try { session.pty?.kill(); } catch {}
+    }
+    ptySessionsMap.clear();
+
+    // Terminate WebSocket clients so server.close() can complete, then close servers.
+    try {
+        for (const client of wss.clients) {
+            try { client.terminate(); } catch {}
+        }
+        wss.close();
+    } catch {}
+
+    // Save the Claude transcript statistics gathered so far, so the next
+    // launch resumes them instead of re-reading the history.
+    server.close(() => {
+        flushClaudeCwdCache().catch(() => {}).finally(() => process.exit(0));
+    });
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
 startServer();

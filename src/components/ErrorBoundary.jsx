@@ -8,7 +8,7 @@ class ErrorBoundary extends React.Component {
 
   static getDerivedStateFromError(error) {
     // Update state so the next render will show the fallback UI
-    return { hasError: true };
+    return { hasError: true, error };
   }
 
   componentDidCatch(error, errorInfo) {
@@ -22,8 +22,29 @@ class ErrorBoundary extends React.Component {
     });
   }
 
+  componentDidUpdate(previousProps) {
+    if (this.state.hasError && previousProps.resetKey !== this.props.resetKey) {
+      this.resetError();
+    }
+  }
+
+  resetError = () => {
+    if (this.props.onReset) this.props.onReset();
+    this.setState({ hasError: false, error: null, errorInfo: null });
+  };
+
   render() {
     if (this.state.hasError) {
+      if (this.props.fallbackRender) {
+        // A render-prop fallback may decline (return null) to fall through to the default UI below.
+        const rendered = this.props.fallbackRender(this.state.error);
+        if (rendered !== null && rendered !== undefined) {
+          return rendered;
+        }
+      } else if (this.props.fallback) {
+        return this.props.fallback;
+      }
+
       // Fallback UI
       return (
         <div className="flex flex-col items-center justify-center p-8 text-center">
@@ -53,7 +74,7 @@ class ErrorBoundary extends React.Component {
             <div className="mt-4">
               <button
                 onClick={() => {
-                  this.setState({ hasError: false, error: null, errorInfo: null });
+                  this.resetError();
                   if (this.props.onRetry) this.props.onRetry();
                 }}
                 className="bg-red-600 text-white px-4 py-2 rounded text-sm hover:bg-red-700 focus:outline-none focus:ring-2 focus:ring-red-500"

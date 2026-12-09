@@ -14,6 +14,7 @@ import { buildGeminiThinkingConfig } from '../shared/geminiThinkingSupport.js';
 import { spawnGemini } from './gemini-cli.js';
 import { BTW_SYSTEM_PROMPT, buildBtwUserMessage } from './utils/btw.js';
 import { GEMINI_MODELS } from '../shared/modelConstants.js';
+import { COMPUTE_GUARD_BLOCK } from './utils/computeGuardPrompt.js';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -311,7 +312,9 @@ async function executeTool(name, rawArgs, workingDir) {
         const count = source.split(oldString).length - 1;
         if (count === 0) return `Error: old_str not found in ${getFileArg(args)}`;
         if (count > 1) return `Error: old_str matches ${count} times — add more context to make it unique`;
-        await fs.writeFile(filePath, source.replace(oldString, newString), 'utf-8');
+        // Use a replacer function so `$` sequences in newString (e.g. `$1`, `$&`, `$$`)
+        // are inserted verbatim instead of being treated as substitution patterns.
+        await fs.writeFile(filePath, source.replace(oldString, () => newString), 'utf-8');
         return `Edited ${getFileArg(args)}`;
       }
 
@@ -1532,7 +1535,7 @@ export async function queryGeminiApi(command, options = {}, ws) {
       projectName: workingDirectory ? encodeProjectPath(workingDirectory) : undefined,
     });
 
-    const systemText = customSystemPrompt || await buildSystemPrompt(workingDirectory);
+    const systemText = [(customSystemPrompt || await buildSystemPrompt(workingDirectory)), COMPUTE_GUARD_BLOCK].filter(Boolean).join('\n\n').trim();
     const systemInstruction = { parts: [{ text: systemText }] };
     const contents = [];
 

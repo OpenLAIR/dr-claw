@@ -11,6 +11,7 @@ import {
   shell,
 } from 'electron';
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -37,6 +38,12 @@ let mainWindow = null;
 let serverProcess = null;
 let serverOrigin = null;
 let quitting = false;
+
+// Per-launch secret shared only with the spawned server (env) and this app's
+// renderer (IPC). The renderer trades it for a normal JWT, so the desktop app
+// never shows the login screen while other local processes and web pages
+// still need a real login. Never put it in a URL or log it.
+const desktopSessionToken = crypto.randomBytes(32).toString('hex');
 
 const singleInstanceLock = app.requestSingleInstanceLock();
 if (!singleInstanceLock) {
@@ -276,6 +283,7 @@ function buildServerEnv(appRoot) {
     ...process.env,
     ELECTRON_RUN_AS_NODE: '1',
     DR_CLAW_DESKTOP: '1',
+    DR_CLAW_DESKTOP_TOKEN: desktopSessionToken,
     DATABASE_PATH: process.env.DATABASE_PATH || databasePath,
     DR_CLAW_RUNTIME_DIR: process.env.DR_CLAW_RUNTIME_DIR || runtimeDir,
     WORKSPACES_ROOT: process.env.WORKSPACES_ROOT || workspacesRoot,
@@ -551,7 +559,27 @@ function buildAppMenu() {
 // IPC handlers
 // ---------------------------------------------------------------------------
 
+function isTrustedRendererFrame(frame) {
+  if (!frame || !serverOrigin) {
+    return false;
+  }
+  try {
+    return new URL(frame.url).origin === new URL(serverOrigin).origin;
+  } catch {
+    return false;
+  }
+}
+
 function registerIpcHandlers() {
+  // Only the top-level page served by our own local server gets the secret.
+  ipcMain.handle('desktop:getSessionToken', (event) => {
+    if (!isTrustedRendererFrame(event.senderFrame) || event.senderFrame.parent) {
+      logDesktop('desktop:getSessionToken refused', { url: event.senderFrame?.url ?? null });
+      return null;
+    }
+    return desktopSessionToken;
+  });
+
   ipcMain.handle('app:getInfo', () => {
     let pkg = {};
     try {
@@ -697,7 +725,8 @@ function registerIpcHandlers() {
 
   ipcMain.handle('notification:show', (_event, title, body) => {
     if (Notification.isSupported()) {
-      const notification = new Notification({ title, body });
+      // Coerce to strings — the Notification constructor throws on non-string input.
+      const notification = new Notification({ title: String(title ?? ''), body: String(body ?? '') });
       notification.show();
       return true;
     }
@@ -705,7 +734,8 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('clipboard:writeText', (_event, text) => {
-    clipboard.writeText(text);
+    // clipboard.writeText throws on non-string input; coerce defensively.
+    clipboard.writeText(String(text ?? ''));
   });
 
   ipcMain.handle('clipboard:readText', () => {
@@ -721,7 +751,9 @@ function createWindow(baseUrl) {
   logDesktop('Creating BrowserWindow', { baseUrl });
 
   const iconPath = path.join(resolveAppRoot(), 'build', 'icon.png');
-  const preloadPath = path.join(__dirname, 'preload.mjs');
+  // Sandboxed preload scripts run in a CommonJS-like environment and cannot
+  // execute ESM imports. Keep this file as .cjs while sandbox remains enabled.
+  const preloadPath = path.join(__dirname, 'preload.cjs');
 
   const savedState = loadWindowState();
   const defaultWidth = 1440;
@@ -738,7 +770,7 @@ function createWindow(baseUrl) {
     backgroundColor: '#0b1220',
     autoHideMenuBar: !isMac,
     icon: iconPath,
-    titleBarStyle: 'default',
+    titleBarStyle: isMac ? 'hiddenInset' : 'default',
     webPreferences: {
       contextIsolation: true,
       sandbox: true,
@@ -829,6 +861,14 @@ function createWindow(baseUrl) {
     logDesktop('did-fail-load', { errorCode, errorDescription, validatedURL });
   });
 
+  mainWindow.webContents.on('preload-error', (_event, failedPreloadPath, error) => {
+    logDesktop('preload-error', {
+      preloadPath: failedPreloadPath,
+      message: error?.message || String(error),
+      stack: error?.stack,
+    });
+  });
+
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
     logDesktop('render-process-gone', details);
   });
@@ -836,7 +876,9 @@ function createWindow(baseUrl) {
   mainWindow.loadURL(baseUrl);
   setTimeout(() => revealWindow('timeout'), 4000);
 
-  if (isDev) {
+  // Set DR_CLAW_NO_DEVTOOLS=1 to run the dev build without the detached
+  // DevTools window.
+  if (isDev && process.env.DR_CLAW_NO_DEVTOOLS !== '1') {
     mainWindow.webContents.openDevTools({ mode: 'detach' });
   }
 }
@@ -845,19 +887,44 @@ function createWindow(baseUrl) {
 // Boot
 // ---------------------------------------------------------------------------
 
-async function boot() {
+let ipcHandlersRegistered = false;
+let bootInFlight = null;
+
+// On macOS the app keeps running after its last window closes, and clicking
+// the Dock icon fires `activate`, which calls boot() again. IPC handlers must
+// only be registered once, and the already-running server must be reused.
+function boot() {
+  if (!bootInFlight) {
+    bootInFlight = bootOnce().finally(() => {
+      bootInFlight = null;
+    });
+  }
+  return bootInFlight;
+}
+
+async function bootOnce() {
   try {
-    const iconPath = path.join(resolveAppRoot(), 'build', 'icon.png');
-    if (isMac && fs.existsSync(iconPath)) {
-      const dockIcon = nativeImage.createFromPath(iconPath);
-      if (!dockIcon.isEmpty()) {
-        app.dock.setIcon(dockIcon);
+    if (isMac) {
+      // In packaged builds the bundled .icns gets the macOS squircle mask
+      // automatically, so skip the runtime override.  In dev mode there's no
+      // .app bundle, so set the dock icon from the pre-masked PNG.
+      if (!app.isPackaged) {
+        const dockIconPath = path.join(resolveAppRoot(), 'build', 'icon-dock.png');
+        if (fs.existsSync(dockIconPath)) {
+          const dockIcon = nativeImage.createFromPath(dockIconPath);
+          if (!dockIcon.isEmpty()) {
+            app.dock.setIcon(dockIcon);
+          }
+        }
       }
     }
 
-    registerIpcHandlers();
+    if (!ipcHandlersRegistered) {
+      registerIpcHandlers();
+      ipcHandlersRegistered = true;
+    }
 
-    const baseUrl = await startServer();
+    const baseUrl = serverProcess && serverOrigin ? serverOrigin : await startServer();
     serverOrigin = baseUrl;
     createWindow(baseUrl);
   } catch (error) {

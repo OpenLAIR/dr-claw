@@ -10,43 +10,11 @@ export function decodeHtmlEntities(text: string) {
     .replace(/&amp;/g, '&');
 }
 
-export function normalizeInlineCodeFences(text: string) {
-  if (!text || typeof text !== 'string') return text;
-  try {
-    return text.replace(/```\s*([^\n\r]+?)\s*```/g, '`$1`');
-  } catch {
-    return text;
-  }
-}
-
 export function unescapeWithMathProtection(text: string) {
-  if (!text || typeof text !== 'string') return text;
-
-  // Rewrite \[..\] / \(..\) into $-delimited form before masking — the mask
-  // below only covers $-delimiters, so without this the \\t → \t replacement
-  // would corrupt \theta / \tau / \n-commands inside bracket-delimited math.
-  let processedText = normalizeLatexDelimiters(text);
-
-  const mathBlocks: string[] = [];
-  const placeholderPrefix = '__MATH_BLOCK_';
-  const placeholderSuffix = '__';
-
-  processedText = processedText.replace(/\$\$([\s\S]*?)\$\$|\$([^\$\n]+?)\$/g, (match) => {
-    const index = mathBlocks.length;
-    mathBlocks.push(match);
-    return `${placeholderPrefix}${index}${placeholderSuffix}`;
-  });
-
-  processedText = processedText.replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\r/g, '\r');
-
-  processedText = processedText.replace(
-    new RegExp(`${placeholderPrefix}(\\d+)${placeholderSuffix}`, 'g'),
-    (match, index) => {
-      return mathBlocks[parseInt(index, 10)];
-    },
+  if (!text || typeof text !== 'string' || !text.includes('\\')) return text;
+  return normalizeLatexDelimiters(text, (prose) =>
+    prose.replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\r/g, '\r'),
   );
-
-  return processedText;
 }
 
 export function escapeRegExp(value: string) {
