@@ -12,6 +12,9 @@
 <a href="https://openlair.github.io/dr-claw">
 <img src="https://img.shields.io/badge/%F0%9F%8C%90-%E4%B8%BB%E9%A1%B5-2563EB?style=for-the-badge" alt="主页" />
 </a>
+<a href="https://aclanthology.org/2026.emnlp-demos.82/">
+<img src="https://img.shields.io/badge/EMNLP%202026-System%20Demos-1F6FEB?style=for-the-badge" alt="EMNLP 2026 System Demonstrations" />
+</a>
 <a href="https://arxiv.org/abs/2609.00365">
 <img src="https://img.shields.io/badge/arXiv-2609.00365-B31B1B?style=for-the-badge&logo=arxiv&logoColor=white" alt="arXiv" />
 </a>
@@ -972,7 +975,40 @@ Dr. Claw 完全响应式设计。在移动设备上：
 
 ## 引用
 
-Dr. Claw 的设计与评测发表于论文 **[Dr. Claw: An AI Scientist Workspace for Vibe Research](https://arxiv.org/abs/2609.00365)**（arXiv:2609.00365），已被 **EMNLP 2026 System Demonstrations** 接收。如果这个项目对你的研究有帮助，欢迎引用我们的工作：
+Dr. Claw 的设计与评测发表于论文 **[Dr. Claw: An AI Scientist Workspace for Vibe Research](https://aclanthology.org/2026.emnlp-demos.82/)**（**EMNLP 2026 System Demonstrations**，[ACL Anthology](https://aclanthology.org/2026.emnlp-demos.82/) · [arXiv:2609.00365](https://arxiv.org/abs/2609.00365)）。机器可读引用元数据见 [`CITATION.cff`](CITATION.cff)。如果这个项目对你的研究有帮助，欢迎引用我们的工作：
+
+```bibtex
+@inproceedings{song-etal-2026-dr,
+    title = "Dr. Claw: An {AI} Scientist Workspace for Vibe Research",
+    author = "Song, Dingjie  and
+      Zhang, Hanrong  and
+      Liu, Dawei  and
+      Liu, Yixin  and
+      Li, Zongxia  and
+      Yuan, Zhengqing  and
+      Zhang, Siqi  and
+      Zou, Henry Peng  and
+      Yan, Zhiling  and
+      Zhang, Yuxuan  and
+      Ye, Yanfang  and
+      Yu, Philip S.  and
+      Sun, Lichao",
+    editor = "Agrawal, Sweta  and
+      Abad, Alberto",
+    booktitle = "Proceedings of the 2026 Conference on Empirical Methods in Natural Language Processing: System Demonstrations",
+    month = oct,
+    year = "2026",
+    address = "Budapest, Hungary",
+    publisher = "Association for Computational Linguistics",
+    url = "https://aclanthology.org/2026.emnlp-demos.82/",
+    doi = "10.18653/2026.emnlp-demos.82",
+    pages = "868--879",
+    ISBN = "979-8-89176-461-3"
+}
+```
+
+<details>
+<summary>arXiv 预印本 BibTeX</summary>
 
 ```bibtex
 @misc{song2026drclaw,
@@ -987,6 +1023,8 @@ Dr. Claw 的设计与评测发表于论文 **[Dr. Claw: An AI Scientist Workspac
   note          = {Accepted to EMNLP 2026 System Demonstrations},
 }
 ```
+
+</details>
 
 ## 致谢
 
