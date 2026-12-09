@@ -12,11 +12,15 @@ import { createRequestId, waitForToolApproval, matchesToolPermission } from './u
 import { getGeminiAuthHeaders } from './utils/geminiOAuth.js';
 import { buildGeminiThinkingConfig } from '../shared/geminiThinkingSupport.js';
 import { spawnGemini } from './gemini-cli.js';
+import { BTW_SYSTEM_PROMPT, buildBtwUserMessage } from './utils/btw.js';
+import { GEMINI_MODELS } from '../shared/modelConstants.js';
+import { COMPUTE_GUARD_BLOCK } from './utils/computeGuardPrompt.js';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 
-export const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+export const GEMINI_API_BASE =
+  process.env.GEMINI_API_BASE || 'https://generativelanguage.googleapis.com/v1beta';
 const CODE_ASSIST_BASE = 'https://cloudcode-pa.googleapis.com/v1internal';
 const MAX_AGENT_TURNS = 30;
 const BASH_TIMEOUT_MS = 120_000;
@@ -308,7 +312,9 @@ async function executeTool(name, rawArgs, workingDir) {
         const count = source.split(oldString).length - 1;
         if (count === 0) return `Error: old_str not found in ${getFileArg(args)}`;
         if (count > 1) return `Error: old_str matches ${count} times — add more context to make it unique`;
-        await fs.writeFile(filePath, source.replace(oldString, newString), 'utf-8');
+        // Use a replacer function so `$` sequences in newString (e.g. `$1`, `$&`, `$$`)
+        // are inserted verbatim instead of being treated as substitution patterns.
+        await fs.writeFile(filePath, source.replace(oldString, () => newString), 'utf-8');
         return `Edited ${getFileArg(args)}`;
       }
 
@@ -1529,7 +1535,7 @@ export async function queryGeminiApi(command, options = {}, ws) {
       projectName: workingDirectory ? encodeProjectPath(workingDirectory) : undefined,
     });
 
-    const systemText = customSystemPrompt || await buildSystemPrompt(workingDirectory);
+    const systemText = [(customSystemPrompt || await buildSystemPrompt(workingDirectory)), COMPUTE_GUARD_BLOCK].filter(Boolean).join('\n\n').trim();
     const systemInstruction = { parts: [{ text: systemText }] };
     const contents = [];
 
@@ -1826,6 +1832,54 @@ export function getActiveGeminiApiSessions() {
       sessionId,
       startTime: session.startTime,
     }));
+}
+
+/**
+ * One-shot, tool-free side question for the /btw overlay.
+ * Uses the non-streaming generateContent endpoint for simplicity.
+ */
+export async function runGeminiBtw({ question, transcript, model, env, userId, signal }) {
+  const userBlock = buildBtwUserMessage(question, transcript);
+  const effectiveModel = model || GEMINI_MODELS.DEFAULT;
+
+  let auth = null;
+  if (env?.GEMINI_API_KEY) {
+    auth = { headers: { 'x-goog-api-key': env.GEMINI_API_KEY }, authMethod: 'api-key' };
+  } else if (env?.GOOGLE_API_KEY) {
+    auth = { headers: { 'x-goog-api-key': env.GOOGLE_API_KEY }, authMethod: 'api-key' };
+  } else {
+    auth = await getGeminiAuthHeaders(userId);
+  }
+
+  if (!auth?.headers) {
+    throw new Error('No Gemini API credentials available');
+  }
+
+  const requestBody = {
+    systemInstruction: { parts: [{ text: BTW_SYSTEM_PROMPT }] },
+    contents: [{ role: 'user', parts: [{ text: userBlock }] }],
+  };
+
+  const url = `${GEMINI_API_BASE}/models/${encodeURIComponent(effectiveModel)}:generateContent`;
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { ...auth.headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify(requestBody),
+    signal,
+  });
+
+  if (!response.ok) {
+    const errorBody = await response.text().catch(() => '');
+    throw new Error(`Gemini API error (${response.status}): ${errorBody.slice(0, 500)}`);
+  }
+
+  const data = await response.json();
+  const answer = data?.candidates?.[0]?.content?.parts
+    ?.map((p) => p.text)
+    .filter(Boolean)
+    .join('') || '';
+
+  return { answer };
 }
 
 setInterval(() => {

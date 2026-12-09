@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
+import { isTemporarySessionId } from '../../../constants/session';
 import {
   buildAssistantMessages,
   decodeHtmlEntities,
@@ -13,10 +14,11 @@ import {
   persistSessionTimerStart,
   safeLocalStorage,
 } from '../utils/chatStorage';
+import { invalidateSessionMessageCache } from './useChatSessionState';
 import { RESUMING_STATUS_TEXT } from '../types/types';
 import i18n from '../../../i18n/config';
 import type { ChatMessage, PendingPermissionRequest } from '../types/types';
-import type { Project, ProjectSession, SessionProvider } from '../../../types/app';
+import type { Project, ProjectSession, SessionNavigationSource, SessionProvider } from '../../../types/app';
 
 type PendingViewSession = {
   sessionId: string | null;
@@ -40,6 +42,8 @@ type LatestChatMessage = {
 };
 
 interface UseChatRealtimeHandlersArgs {
+  onTurnFinished?: (success: boolean) => void;
+  onQueueSessionBound?: (id: string) => void;
   latestMessage: LatestChatMessage | null;
   provider: SessionProvider;
   selectedProject: Project | null;
@@ -66,7 +70,45 @@ interface UseChatRealtimeHandlersArgs {
     sessionId: string,
     sessionProvider?: SessionProvider,
     targetProjectName?: string,
+    options?: { source?: SessionNavigationSource },
   ) => void;
+}
+
+type FinalizeSessionLifecycleOptions = {
+  projectName?: string | null;
+  clearSessionTimerStart?: (sessionId: string) => void;
+  onSessionInactive?: (sessionId?: string | null) => void;
+  onSessionNotProcessing?: (sessionId?: string | null) => void;
+  onSessionStatusResolved?: (sessionId?: string | null, isProcessing?: boolean) => void;
+  invalidateSessionCache?: (projectName: string, sessionId: string) => void;
+};
+
+export function finalizeSessionLifecycle(
+  sessionIds: Array<string | null | undefined>,
+  {
+    projectName,
+    clearSessionTimerStart: clearTimer = clearSessionTimerStart,
+    onSessionInactive,
+    onSessionNotProcessing,
+    onSessionStatusResolved,
+    invalidateSessionCache = invalidateSessionMessageCache,
+  }: FinalizeSessionLifecycleOptions,
+) {
+  const normalizedSessionIds = Array.from(
+    new Set(
+      sessionIds.filter((sessionId): sessionId is string => typeof sessionId === 'string' && sessionId.length > 0),
+    ),
+  );
+
+  normalizedSessionIds.forEach((sessionId) => {
+    clearTimer(sessionId);
+    onSessionInactive?.(sessionId);
+    onSessionNotProcessing?.(sessionId);
+    onSessionStatusResolved?.(sessionId, false);
+    if (projectName) {
+      invalidateSessionCache(projectName, sessionId);
+    }
+  });
 }
 
 const appendStreamingChunk = (
@@ -131,6 +173,8 @@ const isLegacyTaskMasterInstallError = (value: unknown): boolean => {
 };
 
 export function useChatRealtimeHandlers({
+  onTurnFinished,
+  onQueueSessionBound,
   latestMessage,
   provider,
   selectedProject,
@@ -340,7 +384,10 @@ export function useChatRealtimeHandlers({
                 const resultStr = typeof part.content === 'string' ? part.content : JSON.stringify(part.content);
                 const parsedAnswers = parseAskUserAnswers(resultStr);
                 if (parsedAnswers) {
-                  result.toolInput = mergeAnswersIntoToolInput(String(message.toolInput || '{}'), parsedAnswers);
+                  const inputStr = typeof message.toolInput === 'string'
+                    ? message.toolInput
+                    : JSON.stringify(message.toolInput || {});
+                  result.toolInput = mergeAnswersIntoToolInput(inputStr, parsedAnswers);
                 }
               }
               if (message.isSubagentContainer && message.subagentState) {
@@ -434,13 +481,12 @@ export function useChatRealtimeHandlers({
         latestMessage.type === 'gemini-error');
 
     const handleBackgroundLifecycle = (sessionId?: string) => {
-      if (!sessionId) {
-        return;
-      }
-      clearSessionTimerStart(sessionId);
-      onSessionInactive?.(sessionId);
-      onSessionNotProcessing?.(sessionId);
-      onSessionStatusResolved?.(sessionId, false);
+      finalizeSessionLifecycle([sessionId], {
+        projectName: selectedProject?.name,
+        onSessionInactive,
+        onSessionNotProcessing,
+        onSessionStatusResolved,
+      });
     };
 
     const persistStartTime = (startTime?: number | null, ...sessionIds: Array<string | null | undefined>) => {
@@ -471,7 +517,8 @@ export function useChatRealtimeHandlers({
       }));
     };
 
-    const clearLoadingIndicators = () => {
+    const clearLoadingIndicators = (queueResult?: boolean) => {
+      if (queueResult !== undefined) onTurnFinished?.(queueResult);
       setIsLoading(false);
       setCanAbortSession(false);
       setClaudeStatus(null);
@@ -490,12 +537,11 @@ export function useChatRealtimeHandlers({
     };
 
     const markSessionsAsCompleted = (...sessionIds: Array<string | null | undefined>) => {
-      const normalizedSessionIds = sessionIds.filter((id): id is string => typeof id === 'string' && id.length > 0);
-      normalizedSessionIds.forEach((sessionId) => {
-        clearSessionTimerStart(sessionId);
-        onSessionInactive?.(sessionId);
-        onSessionNotProcessing?.(sessionId);
-        onSessionStatusResolved?.(sessionId, false);
+      finalizeSessionLifecycle(sessionIds, {
+        projectName: selectedProject?.name,
+        onSessionInactive,
+        onSessionNotProcessing,
+        onSessionStatusResolved,
       });
     };
 
@@ -523,11 +569,12 @@ export function useChatRealtimeHandlers({
 
     switch (latestMessage.type) {
       case 'session-created':
-        if (latestMessage.sessionId && (!currentSessionId || currentSessionId.startsWith('new-session-'))) {
+        if (latestMessage.sessionId && (!currentSessionId || isTemporarySessionId(currentSessionId))) {
+          onQueueSessionBound?.(latestMessage.sessionId);
           const createdSessionProvider =
             (latestMessage.provider as SessionProvider | undefined) || provider;
           const pendingStartTime = pendingViewSessionRef.current?.startedAt;
-          const temporarySessionId = currentSessionId?.startsWith('new-session-') ? currentSessionId : null;
+          const temporarySessionId = isTemporarySessionId(currentSessionId) ? currentSessionId : null;
           if (temporarySessionId) {
             moveSessionTimerStart(temporarySessionId, latestMessage.sessionId);
           }
@@ -549,7 +596,7 @@ export function useChatRealtimeHandlers({
           }
           setIsSystemSessionChange(true);
           onReplaceTemporarySession?.(latestMessage.sessionId);
-          onNavigateToSession?.(latestMessage.sessionId, createdSessionProvider, selectedProject?.name);
+          onNavigateToSession?.(latestMessage.sessionId, createdSessionProvider, selectedProject?.name, { source: 'system' });
           setPendingPermissionRequests((previous) =>
             previous.map((request) =>
               request.sessionId ? request : { ...request, sessionId: latestMessage.sessionId },
@@ -602,7 +649,7 @@ export function useChatRealtimeHandlers({
           if (!currentSessionId || structuredMessageData.session_id !== currentSessionId) {
             console.log('Claude CLI session duplication or new init detected');
             setIsSystemSessionChange(true);
-            onNavigateToSession?.(structuredMessageData.session_id, 'claude', selectedProject?.name);
+            onNavigateToSession?.(structuredMessageData.session_id, 'claude', selectedProject?.name, { source: 'system' });
             return;
           }
         }
@@ -657,7 +704,7 @@ export function useChatRealtimeHandlers({
           if (!currentSessionId || structuredMessageData.session_id !== currentSessionId) {
             console.log('Gemini CLI session init detected');
             setIsSystemSessionChange(true);
-            onNavigateToSession?.(structuredMessageData.session_id, 'gemini', selectedProject?.name);
+            onNavigateToSession?.(structuredMessageData.session_id, 'gemini', selectedProject?.name, { source: 'system' });
             return;
           }
         }
@@ -780,9 +827,10 @@ export function useChatRealtimeHandlers({
         const pendingSessionId = sessionStorage.getItem('pendingSessionId');
         const completedSessionId = latestMessage.sessionId || currentSessionId || pendingSessionId;
         flushAndFinalizePendingStream();
-        clearLoadingIndicators();
+        clearLoadingIndicators(latestMessage.exitCode == null || latestMessage.exitCode === 0);
         markSessionsAsCompleted(completedSessionId, currentSessionId, selectedSession?.id, pendingSessionId);
         if (pendingSessionId && !currentSessionId && latestMessage.exitCode === 0) {
+          onQueueSessionBound?.(pendingSessionId);
           setCurrentSessionId(pendingSessionId);
           sessionStorage.removeItem('pendingSessionId');
         }
@@ -807,7 +855,7 @@ export function useChatRealtimeHandlers({
           selectedSession?.id ||
           null;
         flushAndFinalizePendingStream();
-        clearLoadingIndicators();
+        clearLoadingIndicators(false);
         markSessionsAsCompleted(erroredSessionId, currentSessionId, selectedSession?.id);
         // Clear pendingSessionId for the errored session (not all sessions — other tabs may be active)
         if (typeof window !== 'undefined') {
@@ -847,7 +895,7 @@ export function useChatRealtimeHandlers({
             if (!isSystemInitForView) return;
             if (!currentSessionId || cursorData.session_id !== currentSessionId) {
               setIsSystemSessionChange(true);
-              onNavigateToSession?.(cursorData.session_id, 'cursor', selectedProject?.name);
+              onNavigateToSession?.(cursorData.session_id, 'cursor', selectedProject?.name, { source: 'system' });
             }
           }
         } catch (error) {
@@ -872,7 +920,7 @@ export function useChatRealtimeHandlers({
       case 'cursor-error':
         if (isLegacyTaskMasterInstallError(latestMessage.error)) break;
         flushAndFinalizePendingStream();
-        clearLoadingIndicators();
+        clearLoadingIndicators(false);
         markSessionsAsCompleted(latestMessage.sessionId, currentSessionId, selectedSession?.id);
         setPendingPermissionRequests([]);
         setChatMessages((previous) => [
@@ -890,7 +938,7 @@ export function useChatRealtimeHandlers({
           syncClaudeStatusStartTime(latestMessage.startTime);
         }
 
-        clearLoadingIndicators();
+        clearLoadingIndicators(!latestMessage.data?.is_error);
         markSessionsAsCompleted(cursorCompletedSessionId, currentSessionId, selectedSession?.id, pendingCursorSessionId);
         try {
           const resultData = latestMessage.data || {};
@@ -917,6 +965,7 @@ export function useChatRealtimeHandlers({
           console.warn('Error handling cursor-result message:', error);
         }
         if (cursorCompletedSessionId && !currentSessionId && cursorCompletedSessionId === pendingCursorSessionId) {
+          onQueueSessionBound?.(cursorCompletedSessionId);
           setCurrentSessionId(cursorCompletedSessionId);
           sessionStorage.removeItem('pendingSessionId');
           if (window.refreshProjects) setTimeout(() => window.refreshProjects?.(), 500);
@@ -1261,7 +1310,7 @@ export function useChatRealtimeHandlers({
         }
 
         if (codexData.type === 'turn_complete' || codexData.type === 'turn_failed') {
-          clearLoadingIndicators();
+          clearLoadingIndicators(codexData.type === 'turn_failed' ? false : undefined);
           markSessionsAsCompleted(latestMessage.sessionId, currentSessionId, selectedSession?.id);
           if (codexData.type === 'turn_failed') {
             setChatMessages((previous) => [...previous, { type: 'error', content: codexData.error?.message || 'Turn failed', timestamp: new Date() }]);
@@ -1274,13 +1323,14 @@ export function useChatRealtimeHandlers({
         const codexPendingSessionId = sessionStorage.getItem('pendingSessionId');
         const codexActualSessionId = latestMessage.actualSessionId || codexPendingSessionId;
         const codexCompletedSessionId = latestMessage.sessionId || currentSessionId || codexPendingSessionId;
-        clearLoadingIndicators();
+        clearLoadingIndicators(latestMessage.exitCode == null || latestMessage.exitCode === 0);
         markSessionsAsCompleted(codexCompletedSessionId, codexActualSessionId, currentSessionId, selectedSession?.id, codexPendingSessionId);
         if (codexPendingSessionId && !currentSessionId) {
+          if (codexActualSessionId) onQueueSessionBound?.(codexActualSessionId);
           setCurrentSessionId(codexActualSessionId);
           setIsSystemSessionChange(true);
           if (codexActualSessionId) {
-            onNavigateToSession?.(codexActualSessionId, 'codex', selectedProject?.name);
+            onNavigateToSession?.(codexActualSessionId, 'codex', selectedProject?.name, { source: 'system' });
           }
           sessionStorage.removeItem('pendingSessionId');
         }
@@ -1291,7 +1341,7 @@ export function useChatRealtimeHandlers({
       case 'codex-error':
         if (isLegacyTaskMasterInstallError(latestMessage.error)) break;
         flushAndFinalizePendingStream();
-        clearLoadingIndicators();
+        clearLoadingIndicators(false);
         markSessionsAsCompleted(latestMessage.sessionId, currentSessionId, selectedSession?.id);
         setPendingPermissionRequests([]);
         setChatMessages((previous) => [...previous, { type: 'error', content: latestMessage.error || 'An error occurred with Codex', timestamp: new Date(), errorType: latestMessage.errorType, isRetryable: latestMessage.isRetryable === true }]);
@@ -1301,13 +1351,13 @@ export function useChatRealtimeHandlers({
         const pendingSessionId = typeof window !== 'undefined' ? sessionStorage.getItem('pendingSessionId') : null;
         const abortedSessionId = latestMessage.sessionId || currentSessionId;
         if (latestMessage.success !== false) {
-          clearLoadingIndicators();
+          clearLoadingIndicators(false);
           markSessionsAsCompleted(abortedSessionId, currentSessionId, selectedSession?.id, pendingSessionId);
           if (pendingSessionId && (!abortedSessionId || pendingSessionId === abortedSessionId)) sessionStorage.removeItem('pendingSessionId');
           setPendingPermissionRequests([]);
           setChatMessages((previous) => [...previous, { type: 'assistant', content: 'Session interrupted by user.', timestamp: new Date() }]);
         } else {
-          clearLoadingIndicators();
+          clearLoadingIndicators(false);
           setPendingPermissionRequests([]);
           setChatMessages((previous) => [...previous, { type: 'error', content: 'Session has already finished.', timestamp: new Date() }]);
         }
@@ -1339,7 +1389,7 @@ export function useChatRealtimeHandlers({
           }
         } else if (isCurrentSession && latestMessage.isProcessing === false) {
           clearSessionTimerStart(statusSessionId);
-          clearLoadingIndicators();
+          clearLoadingIndicators(false);
           onSessionNotProcessing?.(statusSessionId);
           onSessionStatusResolved?.(statusSessionId, false);
         }
@@ -1404,6 +1454,8 @@ export function useChatRealtimeHandlers({
         break;
     }
   }, [
+    onTurnFinished,
+    onQueueSessionBound,
     latestMessage, provider, selectedProject, selectedSession, currentSessionId, setCurrentSessionId,
     setChatMessages, setIsLoading, setCanAbortSession, setClaudeStatus, setStatusTextOverride, setTokenBudget,
     setIsSystemSessionChange, setPendingPermissionRequests, onSessionInactive, onSessionProcessing,

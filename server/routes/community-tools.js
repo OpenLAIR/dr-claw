@@ -1,11 +1,15 @@
 import express from 'express';
+import { readMigratedConfig } from '../utils/readMigratedConfig.js';
 import { spawn } from 'child_process';
 import { promises as fs } from 'fs';
 import path from 'path';
 import os from 'os';
+import { fileURLToPath } from 'url';
 import { loadAllNodes, loadNodeConfig, ComputeNode } from '../compute-node.js';
 
 const router = express.Router();
+const INSTALL_ROOT = fileURLToPath(new URL('../../', import.meta.url));
+const CODEX_REVIEWER_BRIDGE = path.join(INSTALL_ROOT, 'skills/aris-infra/mcp-servers/codex-exec/server.py');
 
 // Ensure ~/.local/bin and common paths are on PATH for spawned processes
 const EXTENDED_ENV = {
@@ -72,25 +76,20 @@ router.post('/configure', async (req, res) => {
     } else {
       // Use __dirname parent (VibeLab root) as default
       // community-tools.js is in server/routes/ — go up 2 levels to VibeLab root
-      resolvedPath = path.resolve(path.join(path.dirname(new URL(import.meta.url).pathname), '..', '..'));
+      resolvedPath = INSTALL_ROOT;
     }
 
     const results = { steps: [], errors: [] };
 
-    // ── Step 1: Write API keys to ~/.openclaw/community-tools.json ──
+    // ── Step 1: Write API keys to ~/.dr-claw/community-tools.json ──
     // (NOT project .env — writing .env triggers Vite restart and kills the fetch)
     if (apiKeys && Object.keys(apiKeys).length > 0) {
       try {
-        const configDir = path.join(os.homedir(), '.openclaw');
+        const configDir = path.join(os.homedir(), '.dr-claw');
         const configPath = path.join(configDir, 'community-tools.json');
         await fs.mkdir(configDir, { recursive: true });
 
-        let existing = {};
-        try {
-          existing = JSON.parse(await fs.readFile(configPath, 'utf8'));
-        } catch {
-          // file doesn't exist yet
-        }
+        const existing = await readMigratedConfig(configPath, {});
 
         // Merge keys into config
         const envKeys = existing.envKeys || {};
@@ -112,7 +111,7 @@ router.post('/configure', async (req, res) => {
           .join('\n') + '\n';
         await fs.writeFile(rcPath, rcContent, { mode: 0o600 });
 
-        results.steps.push({ step: 'env', status: 'ok', message: `Saved ${Object.keys(apiKeys).length} key(s) to ~/.openclaw/community-tools.json` });
+        results.steps.push({ step: 'env', status: 'ok', message: `Saved ${Object.keys(apiKeys).length} key(s) to ~/.dr-claw/community-tools.json` });
       } catch (err) {
         results.errors.push({ step: 'env', error: err.message });
       }
@@ -122,7 +121,7 @@ router.post('/configure', async (req, res) => {
     if (mcpBackend) {
       try {
         const mcpCommands = {
-          codex: ['mcp', 'add', 'codex', '-s', 'user', '--', 'codex', 'mcp-server'],
+          codex: ['mcp', 'add', 'codex', '-s', 'user', '--', 'python3', CODEX_REVIEWER_BRIDGE],
           'llm-chat': ['mcp', 'add', 'llm-chat', '-s', 'user', '--', 'python3', path.join(resolvedPath, 'skills/aris-infra/mcp-servers/llm-chat/server.py')],
           gemini: ['mcp', 'add', 'gemini-review', '-s', 'user', '--', 'python3', path.join(resolvedPath, 'skills/aris-infra/mcp-servers/gemini-review/server.py')],
         };
@@ -148,6 +147,9 @@ router.post('/configure', async (req, res) => {
           if (alreadyRegistered) {
             results.steps.push({ step: 'mcp', status: 'skipped', message: `${mcpBackend} MCP already registered` });
           } else {
+            // Resolve bundled code from the installation, never the research project.
+            // Fail before registering a dead entry if the bundle is incomplete.
+            if (mcpBackend === 'codex') await fs.access(CODEX_REVIEWER_BRIDGE);
             await spawnAsync('claude', args, { env: EXTENDED_ENV });
             results.steps.push({ step: 'mcp', status: 'ok', message: `Registered ${mcpBackend} MCP server` });
           }
@@ -238,8 +240,11 @@ router.get('/status', async (req, res) => {
     }
 
     const resolvedPath = path.resolve(projectPath);
-    // Validate path is within home directory to prevent path traversal
-    if (!resolvedPath.startsWith(os.homedir())) {
+    // Validate path is within home directory to prevent path traversal.
+    // Compare against a resolved home dir with a trailing separator so a sibling
+    // directory sharing the prefix (e.g. /Users/victimEvil) cannot bypass the check.
+    const home = path.resolve(os.homedir());
+    if (resolvedPath !== home && !resolvedPath.startsWith(home + path.sep)) {
       return res.status(403).json({ error: 'Invalid path' });
     }
     const status = {

@@ -67,6 +67,7 @@ import sqlite3 from 'sqlite3';
 import { open } from 'sqlite';
 import os from 'os';
 import { stripInternalContextPrefix } from './utils/sessionFormatting.js';
+import { matchMessages, scanJsonlTranscript, tokenizeSearchQuery } from './utils/sessionContentSearch.js';
 import {
   buildToolResultMessage,
   buildToolUseMessage,
@@ -84,9 +85,23 @@ import {
   normalizeSessionMode,
   readExplicitSessionModeFromMetadata,
 } from './utils/sessionMode.js';
+import { resolveNanoSessionAbsPath, safeNanoSessionFilename } from './nanoSessionPaths.js';
+import { readJsonlLinesFrom } from './utils/jsonlTailReader.js';
+import { createClaudeCwdFoldCache } from './utils/claudeCwdFoldCache.js';
+import { EventEmitter } from 'events';
+import { syncProjectSkillLinks } from './utils/skillLinks.js';
+import { BUNDLED_SKILLS_DIR, collectAllSkillDirs, getUserSkillsDir } from './utils/skillRoots.js';
+import { readSkillManifest, resolveProjectSkillStates } from './utils/skillDefaults.js';
+
+/**
+ * Emitted when a background discovery pass changes the project set, so the
+ * server can push a fresh list to connected clients. Background work must never
+ * make an HTTP handler wait — see scheduleCodexProjectSync().
+ */
+const projectsEvents = new EventEmitter();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DRCLAW_SKILLS_DIR = path.join(__dirname, '..', 'skills');
+const DRCLAW_SKILLS_DIR = BUNDLED_SKILLS_DIR;
 const PROJECT_SKILL_FOLDERS = ['.claude', '.agents', '.cursor', '.gemini'];
 const PROJECT_PIPELINE_FOLDERS = ['Survey', 'Ideation', 'Experiment', 'Publication', 'Promotion'];
 const LEGACY_DEFAULT_WORKSPACES_ROOT = path.join(os.homedir(), 'vibelab');
@@ -247,6 +262,77 @@ async function bootstrapProjectsIndexFromLegacySources(config, projectDb, userId
   return seededCount;
 }
 
+const _bootstrapInFlightByUser = new Map(); // userKey -> Promise
+
+function getIndexedProjectsSignature(projectDb, userId) {
+  return JSON.stringify(projectDb.getAllProjects(userId || null).map((project) => [
+    project.id,
+    project.path,
+    project.display_name,
+    project.metadata ?? null,
+  ]));
+}
+
+// Run the legacy-source bootstrap at most once at a time per user. Resolves
+// when it has finished (never rejects) and emits 'projects-changed' when it
+// changed the indexed projects, so a caller that did not wait still sees them.
+function scheduleLegacyBootstrap(config, projectDb, userId = null, visibleWorkspaceRoots = []) {
+  const userKey = userId || '__anonymous__';
+  const inFlight = _bootstrapInFlightByUser.get(userKey);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  let before = null;
+  try {
+    before = getIndexedProjectsSignature(projectDb, userId);
+  } catch (_) {}
+
+  const pending = bootstrapProjectsIndexFromLegacySources(config, projectDb, userId, visibleWorkspaceRoots)
+    .then(() => {
+      _lastBootstrapByUser.set(userKey, Date.now());
+      let after = null;
+      try {
+        after = getIndexedProjectsSignature(projectDb, userId);
+      } catch (_) {}
+      if (before !== after) {
+        projectsEvents.emit('projects-changed', { reason: 'legacy-bootstrap' });
+      }
+    })
+    .catch((error) => {
+      console.warn('[projects] Legacy project bootstrap failed:', error.message);
+    })
+    .finally(() => {
+      _bootstrapInFlightByUser.delete(userKey);
+    });
+
+  _bootstrapInFlightByUser.set(userKey, pending);
+  return pending;
+}
+
+/**
+ * Build the Claude transcript directory index in the background right after
+ * the server starts, so the first session-message request after a launch does
+ * not have to wait for it.
+ */
+function warmClaudeProjectIndex() {
+  if (claudeDirIndexPromise) {
+    return claudeDirIndexPromise.then(() => {}, () => {});
+  }
+  const startedAt = Date.now();
+  return ensureClaudeDirIndex().then((index) => {
+    const { reused, resumed, rescanned } = getClaudeCwdFoldCache().stats;
+    console.log(`[projects] Indexed Claude transcript directories for ${index.size} paths in ${Date.now() - startedAt} ms (files reused ${reused}, resumed ${resumed}, read in full ${rescanned})`);
+  }, (error) => {
+    console.warn('[projects] Could not index Claude transcript directories:', error.message);
+  });
+}
+
+/** Persist pending Claude cwd statistics; called on shutdown. */
+function flushClaudeCwdCache() {
+  return claudeCwdFoldCache ? claudeCwdFoldCache.flush() : Promise.resolve();
+}
+
 function collectCodexProjectCandidates(sessionsByProject = new Map()) {
   const candidatesByProject = new Map();
 
@@ -291,6 +377,53 @@ function collectCodexProjectCandidates(sessionsByProject = new Map()) {
 
 const CODEX_SYNC_COOLDOWN_MS = 30_000;
 let lastCodexSyncTimestamp = 0;
+let codexSyncInFlight = null;
+let lastCodexSyncSignature = '';
+let lastBroadcastCodexSyncSignature = null;
+
+/**
+ * Run the Codex discovery sync without blocking the caller.
+ *
+ * getProjects() answers from the project database, so it does not need the sync
+ * to finish first — and it must not wait for it. The first sync after start-up
+ * walks the whole ~/.codex/sessions tree, which can take many seconds on a heavy
+ * user; awaiting it made the initial /api/projects request (and therefore the
+ * whole UI) hang. Instead the sync runs in the background and emits
+ * 'projects-changed' when it actually adds something, which the server
+ * re-broadcasts so newly discovered projects appear without a manual refresh.
+ */
+function scheduleCodexProjectSync(config, projectDb, userId = null, visibleWorkspaceRoots = []) {
+  if (codexSyncInFlight) {
+    return codexSyncInFlight;
+  }
+
+  if (Date.now() - lastCodexSyncTimestamp < CODEX_SYNC_COOLDOWN_MS) {
+    return Promise.resolve(0);
+  }
+
+  codexSyncInFlight = syncDiscoveredProjectsFromCodexSessions(config, projectDb, userId, visibleWorkspaceRoots)
+    .then((syncedProjects) => {
+      // Only wake the UI when the sync actually changed something; otherwise a
+      // steady 30s cadence of no-op syncs would keep re-broadcasting an
+      // identical project list to every connected client. The signature covers
+      // session counts and newest activity per project, not just project names —
+      // a new Codex session inside an existing project changes the sidebar too.
+      if (lastCodexSyncSignature !== lastBroadcastCodexSyncSignature) {
+        lastBroadcastCodexSyncSignature = lastCodexSyncSignature;
+        projectsEvents.emit('projects-changed', { reason: 'codex-sync', syncedProjects });
+      }
+      return syncedProjects;
+    })
+    .catch((error) => {
+      console.warn('[projects] Codex discovery sync failed:', error.message);
+      return 0;
+    })
+    .finally(() => {
+      codexSyncInFlight = null;
+    });
+
+  return codexSyncInFlight;
+}
 
 async function syncDiscoveredProjectsFromCodexSessions(config, projectDb, userId = null, visibleWorkspaceRoots = []) {
   const now = Date.now();
@@ -302,6 +435,7 @@ async function syncDiscoveredProjectsFromCodexSessions(config, projectDb, userId
   const discoveredSessions = await buildCodexSessionsIndex();
   const candidates = collectCodexProjectCandidates(discoveredSessions);
   let syncedProjects = 0;
+  const syncedProjectFingerprints = [];
 
   for (const candidate of candidates) {
     const { projectName, projectPath, sessions } = candidate;
@@ -355,8 +489,16 @@ async function syncDiscoveredProjectsFromCodexSessions(config, projectDb, userId
     }
 
     syncedProjects += 1;
+    // Track enough per-project detail that a new session inside an already
+    // known project still registers as a change worth broadcasting.
+    const newestActivity = sessions.reduce((newest, session) => {
+      const activity = new Date(session.lastActivity || 0).getTime();
+      return activity > newest ? activity : newest;
+    }, 0);
+    syncedProjectFingerprints.push(`${projectName}:${sessions.length}:${newestActivity}`);
   }
 
+  lastCodexSyncSignature = syncedProjectFingerprints.sort().join('\n');
   lastCodexSyncTimestamp = Date.now();
   return syncedProjects;
 }
@@ -544,9 +686,43 @@ async function detectTaskMasterFolder(projectPath) {
 // Cache for extracted project directories
 const projectDirectoryCache = new Map();
 
+let claudeCwdFoldCache = null;
+
+function getClaudeCwdFoldCache() {
+  if (!claudeCwdFoldCache) {
+    claudeCwdFoldCache = createClaudeCwdFoldCache({
+      cacheFile: path.join(os.homedir(), '.dr-claw', 'cache', 'claude-project-cwds.json'),
+    });
+  }
+  return claudeCwdFoldCache;
+}
+
+// Reverse index of Claude CLI session directories: real project path -> dir names
+// under ~/.claude/projects. Built lazily, invalidated together with the directory cache.
+let claudeDirIndexPromise = null;
+let claudeDirIndexReady = false;
+
+function ensureClaudeDirIndex() {
+  if (!claudeDirIndexPromise) {
+    const pending = buildClaudeDirIndex();
+    claudeDirIndexPromise = pending;
+    claudeDirIndexReady = false;
+    pending.then(() => {
+      if (claudeDirIndexPromise === pending) claudeDirIndexReady = true;
+    }, () => {});
+  }
+  return claudeDirIndexPromise;
+}
+
+function invalidateClaudeDirIndex() {
+  claudeDirIndexPromise = null;
+  claudeDirIndexReady = false;
+}
+
 // Clear cache when needed (called when project files change)
 function clearProjectDirectoryCache() {
   projectDirectoryCache.clear();
+  invalidateClaudeDirIndex();
 }
 
 // Load project configuration file
@@ -831,11 +1007,26 @@ async function generateDisplayName(projectName, actualProjectDir = null) {
 }
 
 // Extract the actual project directory from JSONL sessions (with caching)
+// Concurrent callers for the same project share one scan instead of each
+// reading the project's transcripts (startup fires several such requests).
+const projectDirectoryInFlight = new Map();
+
 async function extractProjectDirectory(projectName) {
-  // Check cache first
   if (projectDirectoryCache.has(projectName)) {
     return projectDirectoryCache.get(projectName);
   }
+  const inFlight = projectDirectoryInFlight.get(projectName);
+  if (inFlight) {
+    return inFlight;
+  }
+  const pending = computeProjectDirectory(projectName).finally(() => {
+    projectDirectoryInFlight.delete(projectName);
+  });
+  projectDirectoryInFlight.set(projectName, pending);
+  return pending;
+}
+
+async function computeProjectDirectory(projectName) {
 
   // Check project config for originalPath (manually added projects via UI or platform)
   // This handles projects with dashes in their directory names correctly
@@ -847,7 +1038,7 @@ async function extractProjectDirectory(projectName) {
   }
 
   const projectDir = path.join(os.homedir(), '.claude', 'projects', projectName);
-  const cwdCounts = new Map();
+  let cwdCounts = new Map();
   let latestTimestamp = 0;
   let latestCwd = null;
   let extractedPath;
@@ -864,37 +1055,13 @@ async function extractProjectDirectory(projectName) {
       const decoded = projectName.replace(/-/g, '/');
       extractedPath = decoded === '/' ? os.homedir() : decoded;
     } else {
-      // Process all JSONL files to collect cwd values
-      for (const file of jsonlFiles) {
-        const jsonlFile = path.join(projectDir, file);
-        const fileStream = fsSync.createReadStream(jsonlFile);
-        const rl = readline.createInterface({
-          input: fileStream,
-          crlfDelay: Infinity
-        });
-
-        for await (const line of rl) {
-          if (line.trim()) {
-            try {
-              const entry = JSON.parse(line);
-
-              if (entry.cwd) {
-                // Count occurrences of each cwd
-                cwdCounts.set(entry.cwd, (cwdCounts.get(entry.cwd) || 0) + 1);
-
-                // Track the most recent cwd
-                const timestamp = new Date(entry.timestamp || 0).getTime();
-                if (timestamp > latestTimestamp) {
-                  latestTimestamp = timestamp;
-                  latestCwd = entry.cwd;
-                }
-              }
-            } catch (parseError) {
-              // Skip malformed lines
-            }
-          }
-        }
-      }
+      // Collect cwd values from all JSONL files. The per-file statistics are
+      // cached on disk and resumed incrementally (transcripts are append-only),
+      // so a cold server start no longer re-reads the whole Claude history.
+      const merged = await getClaudeCwdFoldCache().foldDirectory(projectDir, jsonlFiles);
+      cwdCounts = merged.counts;
+      latestTimestamp = merged.latestTimestamp;
+      latestCwd = merged.latestCwd;
 
       // Determine the best cwd to use
       if (cwdCounts.size === 0) {
@@ -952,6 +1119,76 @@ async function extractProjectDirectory(projectName) {
 
     return extractedPath;
   }
+}
+
+async function buildClaudeDirIndex() {
+  const claudeProjectsRoot = path.join(os.homedir(), '.claude', 'projects');
+  const index = new Map();
+
+  let entries;
+  try {
+    entries = await fs.readdir(claudeProjectsRoot, { withFileTypes: true });
+  } catch (_) {
+    return index;
+  }
+
+  const directories = entries.filter((entry) => entry.isDirectory());
+  // Resolve a few directories at a time (I/O bound); results are applied in
+  // listing order so the index stays deterministic.
+  const resolvedPaths = await mapWithConcurrency(directories, 4, (entry) =>
+    extractProjectDirectory(entry.name).catch(() => null));
+
+  for (const [i, entry] of directories.entries()) {
+    const resolvedPath = resolvedPaths[i];
+    if (!resolvedPath) {
+      continue;
+    }
+    const key = path.resolve(resolvedPath);
+    const dirNames = index.get(key) || [];
+    dirNames.push(entry.name);
+    index.set(key, dirNames);
+  }
+
+  return index;
+}
+
+// Resolve the Claude CLI session directories for a project. The CLI encodes the
+// cwd into a directory name under ~/.claude/projects with its own lossy scheme
+// that can change between CLI versions, so instead of recomputing that encoding
+// we discover directories by the cwd recorded inside their jsonl files. Returns
+// absolute paths; may be empty (no sessions yet) or contain several directories
+// (historic encodings of the same path).
+//
+// `options.sessionId`: callers that read a single session pass its id. While the
+// index is still being built (the first launch after an upgrade reads the whole
+// Claude history once), such a read does not wait for it when the session's
+// transcript is in the project's own same-name directory.
+async function resolveClaudeProjectDirs(projectName, projectPath = null, options = {}) {
+  const claudeProjectsRoot = path.join(os.homedir(), '.claude', 'projects');
+  const dirNames = new Set();
+
+  // Projects discovered by scanning ~/.claude/projects are named after the
+  // directory itself, so a same-name directory always belongs to the project.
+  if (projectName && await pathExists(path.join(claudeProjectsRoot, projectName))) {
+    dirNames.add(projectName);
+  }
+
+  if (options.sessionId && /^[A-Za-z0-9_-]+$/.test(options.sessionId) && dirNames.size > 0 && !claudeDirIndexReady
+    && await pathExists(path.join(claudeProjectsRoot, projectName, `${options.sessionId}.jsonl`))) {
+    ensureClaudeDirIndex();
+    return [path.join(claudeProjectsRoot, projectName)];
+  }
+
+  const resolvedPath = projectPath
+    || (projectName ? await extractProjectDirectory(projectName).catch(() => null) : null);
+  if (resolvedPath) {
+    const index = await ensureClaudeDirIndex();
+    for (const dirName of index.get(path.resolve(resolvedPath)) || []) {
+      dirNames.add(dirName);
+    }
+  }
+
+  return [...dirNames].map((dirName) => path.join(claudeProjectsRoot, dirName));
 }
 
 async function mapWithConcurrency(items, concurrency, mapper) {
@@ -1040,6 +1277,20 @@ function mapIndexedSessionToProjectSession(session, provider) {
     };
   }
 
+  if (provider === 'nano') {
+    return {
+      id: session.id,
+      summary: baseName || 'Nano Claude Code Session',
+      name: baseName || 'Nano Claude Code Session',
+      createdAt,
+      lastActivity,
+      messageCount,
+      mode,
+      tags,
+      __provider: 'nano',
+    };
+  }
+
   return {
     id: session.id,
     summary: baseName || 'New Session',
@@ -1062,6 +1313,8 @@ function getSessionPlaceholderName(provider) {
       return 'Gemini Session';
     case 'openrouter':
       return 'OpenRouter Session';
+    case 'nano':
+      return 'Nano Claude Code Session';
     default:
       return 'New Session';
   }
@@ -1136,24 +1389,38 @@ async function reconcileIndexedSessionFromSource(projectName, provider, parsedSe
   });
 }
 
+async function findClaudeSessionFile(projectDirs, sessionId) {
+  for (const projectDir of projectDirs) {
+    const candidate = path.join(projectDir, `${sessionId}.jsonl`);
+    if (await pathExists(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
 async function reconcileClaudeSessionIndex(projectName, targetSessionId = null) {
   if (targetSessionId) {
-    const projectDir = path.join(os.homedir(), '.claude', 'projects', projectName);
-    const sessionFile = path.join(projectDir, `${targetSessionId}.jsonl`);
     const { sessionDb } = await import('./database/db.js');
+    const projectPath = await extractProjectDirectory(projectName).catch(() => null);
 
-    try {
-      await fs.access(sessionFile);
-    } catch (error) {
-      if (error?.code === 'ENOENT') {
-        return { sessions: [], hasMore: false, total: 0, session: null };
-      }
-      throw error;
+    let projectDirs = await resolveClaudeProjectDirs(projectName, projectPath);
+    let sessionFile = await findClaudeSessionFile(projectDirs, targetSessionId);
+
+    if (!sessionFile) {
+      // The CLI may have just created a brand-new directory for this project
+      // that isn't in the reverse index yet — rebuild once before giving up.
+      invalidateClaudeDirIndex();
+      projectDirs = await resolveClaudeProjectDirs(projectName, projectPath);
+      sessionFile = await findClaudeSessionFile(projectDirs, targetSessionId);
+    }
+
+    if (!sessionFile) {
+      return { sessions: [], hasMore: false, total: 0, session: null };
     }
 
     const dbSessions = sessionDb.getSessionsByProject(projectName);
     const dbSessionMap = new Map(dbSessions.filter((session) => session.provider === 'claude').map((session) => [session.id, session]));
-    const projectPath = await extractProjectDirectory(projectName).catch(() => null);
     const result = await parseJsonlSessions(sessionFile, projectName, dbSessionMap);
     const session = (result.sessions || []).find((item) => item.id === targetSessionId) || null;
 
@@ -1172,7 +1439,7 @@ async function reconcileClaudeSessionIndex(projectName, targetSessionId = null) 
     };
   }
 
-  return getSessions(projectName, 0, Infinity);
+  return getSessions(projectName, 0, 0);
 }
 
 async function reconcileGeminiSessionIndex(projectPath, options = {}) {
@@ -1297,15 +1564,19 @@ async function getProjects(userId, progressCallback = null) {
   const now = Date.now();
   const userKey = userId || '__anonymous__';
   if (now - (_lastBootstrapByUser.get(userKey) || 0) > BOOTSTRAP_STALENESS_MS) {
-    await bootstrapProjectsIndexFromLegacySources(
-      config,
-      projectDb,
-      userId || null,
-      visibleWorkspaceRoots,
-    );
-    _lastBootstrapByUser.set(userKey, now);
+    if (projectDb.getAllProjects(userId || null).length > 0) {
+      // The project database already has this user's projects (every launch
+      // after the first), so answer from it now and let the scan publish what
+      // it adds through 'projects-changed'. On a fresh database there is
+      // nothing to show yet, so that first call still waits for the scan.
+      scheduleLegacyBootstrap(config, projectDb, userId || null, visibleWorkspaceRoots);
+    } else {
+      await scheduleLegacyBootstrap(config, projectDb, userId || null, visibleWorkspaceRoots);
+    }
   }
-  await syncDiscoveredProjectsFromCodexSessions(config, projectDb, userId || null, visibleWorkspaceRoots);
+  // Fire-and-forget: the response is built from the project database, so it must
+  // not wait on a filesystem walk of ~/.codex/sessions.
+  scheduleCodexProjectSync(config, projectDb, userId || null, visibleWorkspaceRoots);
   const dbProjects = projectDb.getAllProjects(userId || null);
 
   try {
@@ -1384,6 +1655,7 @@ async function getProjects(userId, progressCallback = null) {
       const geminiSessions = projectSessions.filter((session) => session.provider === 'gemini');
       const openrouterSessions = projectSessions.filter((session) => session.provider === 'openrouter');
       const localSessions = projectSessions.filter((session) => session.provider === 'local');
+      const nanoSessions = projectSessions.filter((session) => session.provider === 'nano');
 
       project.sessions = claudeSessions.slice(0, 5).map((session) => mapIndexedSessionToProjectSession(session, 'claude'));
       project.sessionMeta = {
@@ -1395,6 +1667,7 @@ async function getProjects(userId, progressCallback = null) {
       project.geminiSessions = geminiSessions.slice(0, 5).map((session) => mapIndexedSessionToProjectSession(session, 'gemini'));
       project.openrouterSessions = openrouterSessions.slice(0, 5).map((session) => mapIndexedSessionToProjectSession(session, 'openrouter'));
       project.localSessions = localSessions.slice(0, 5).map((session) => mapIndexedSessionToProjectSession(session, 'local'));
+      project.nanoSessions = nanoSessions.slice(0, 5).map((session) => mapIndexedSessionToProjectSession(session, 'nano'));
 
       const taskmasterResult = await detectTaskMasterFolder(actualProjectDir).catch(() => null);
 
@@ -1457,43 +1730,55 @@ async function getTrashedProjects(userId = null) {
 }
 
 async function getSessions(projectName, limit = 5, offset = 0, userId = null) {
-  const projectDir = path.join(os.homedir(), '.claude', 'projects', projectName);
   const { sessionDb } = await import('./database/db.js');
 
   try {
-    // Check if the project directory exists before trying to read it
-    try {
-      await fs.access(projectDir);
-    } catch (err) {
-      if (err.code === 'ENOENT') {
-        // No Claude sessions for this project yet, which is fine for manual projects
-        return { sessions: [], hasMore: false, total: 0 };
+    const projectPath = await extractProjectDirectory(projectName).catch(() => null);
+    const projectDirs = await resolveClaudeProjectDirs(projectName, projectPath);
+
+    // Collect session files from every directory the CLI may have used for this project
+    const jsonlFilePaths = [];
+    for (const projectDir of projectDirs) {
+      let files;
+      try {
+        files = await fs.readdir(projectDir);
+      } catch (err) {
+        if (err.code === 'ENOENT') {
+          continue;
+        }
+        throw err;
       }
-      throw err;
+      for (const file of files) {
+        if (file.endsWith('.jsonl') && !file.startsWith('agent-')) {
+          jsonlFilePaths.push(path.join(projectDir, file));
+        }
+      }
     }
 
-    const files = await fs.readdir(projectDir);
-    const jsonlFiles = files.filter(file => file.endsWith('.jsonl') && !file.startsWith('agent-'));
-
-    if (jsonlFiles.length === 0) {
+    if (jsonlFilePaths.length === 0) {
+      // No Claude sessions for this project yet, which is fine for manual projects
       return { sessions: [], hasMore: false, total: 0 };
     }
 
     // Fetch indexed sessions from database - filter by userId?
     // Usually sessions inherit project ownership, but we store it anyway.
-    const dbSessions = sessionDb.getSessionsByProject(projectName);
+    // Placeholder rows written at spawn time are keyed by dr-claw's own encoding
+    // of the project path, which can differ from the name of a directory-derived
+    // project — query both keys.
+    const dbSessions = [...sessionDb.getSessionsByProject(projectName)];
+    if (projectPath) {
+      const altProjectName = encodeProjectPath(projectPath);
+      if (altProjectName !== projectName) {
+        dbSessions.push(...sessionDb.getSessionsByProject(altProjectName));
+      }
+    }
     const dbSessionMap = new Map(dbSessions.filter(s => s.provider === 'claude').map(s => [s.id, s]));
-    const projectPath = await extractProjectDirectory(projectName).catch(() => null);
-
-    // ... (rest of getSessions remains mostly same, but ensures it uses the DB map correctly)
-
 
     // Sort files by modification time (newest first)
     const filesWithStats = await Promise.all(
-      jsonlFiles.map(async (file) => {
-        const filePath = path.join(projectDir, file);
+      jsonlFilePaths.map(async (filePath) => {
         const stats = await fs.stat(filePath);
-        return { file, mtime: stats.mtime };
+        return { filePath, mtime: stats.mtime };
       })
     );
     filesWithStats.sort((a, b) => b.mtime - a.mtime);
@@ -1503,9 +1788,8 @@ async function getSessions(projectName, limit = 5, offset = 0, userId = null) {
     const uuidToSessionMap = new Map();
 
     // Collect all sessions and entries from all files
-    for (const { file } of filesWithStats) {
-      const jsonlFile = path.join(projectDir, file);
-      const result = await parseJsonlSessions(jsonlFile, projectName, dbSessionMap);
+    for (const { filePath } of filesWithStats) {
+      const result = await parseJsonlSessions(filePath, projectName, dbSessionMap);
 
       result.sessions.forEach(session => {
         if (!allSessions.has(session.id)) {
@@ -1879,6 +2163,119 @@ async function parseAgentTools(filePath) {
   return tools;
 }
 
+function extractNanoMessageText(content) {
+  if (typeof content === 'string') {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return '';
+  }
+  const parts = [];
+  for (const block of content) {
+    if (typeof block === 'string') {
+      parts.push(block);
+    } else if (block && typeof block === 'object') {
+      if (block.type === 'text' && block.text) {
+        parts.push(String(block.text));
+      }
+    }
+  }
+  return parts.join('\n');
+}
+
+/**
+ * Real cwd for Nano session files. encodeProjectPath ↔ simple decode in extractProjectDirectory
+ * is lossy; session metadata and projects.path store the authoritative path.
+ */
+async function resolveNanoProjectDirectory(projectName, sessionId) {
+  const { sessionDb, projectDb } = await import('./database/db.js');
+  const session = sessionDb.getSessionById(sessionId);
+  const metaPath = session?.metadata?.projectPath;
+  if (typeof metaPath === 'string' && metaPath.trim()) {
+    return metaPath.trim();
+  }
+  const projectRow = projectDb.getProjectById(projectName);
+  if (projectRow?.path && typeof projectRow.path === 'string' && projectRow.path.trim()) {
+    return projectRow.path.trim();
+  }
+  return extractProjectDirectory(projectName);
+}
+
+/** Prefer ~/.dr-claw/nano-sessions; fall back to legacy <projectCwd>/drclaw-nano-*.json */
+async function findNanoSessionStoragePath(projectName, sessionId) {
+  const central = resolveNanoSessionAbsPath(sessionId);
+  if (central) {
+    try {
+      await fs.access(central);
+      return central;
+    } catch (_) {
+      // legacy below
+    }
+  }
+  const basename = safeNanoSessionFilename(sessionId);
+  if (!basename) {
+    return null;
+  }
+  try {
+    const projectPath = await resolveNanoProjectDirectory(projectName, sessionId);
+    const legacy = path.join(projectPath, basename);
+    await fs.access(legacy);
+    return legacy;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function unlinkNanoSessionFilesEverywhere(projectName, sessionId) {
+  let deleted = false;
+  const central = resolveNanoSessionAbsPath(sessionId);
+  if (central) {
+    try {
+      await fs.unlink(central);
+      deleted = true;
+    } catch (e) {
+      if (e?.code !== 'ENOENT') {
+        throw e;
+      }
+    }
+  }
+  const basename = safeNanoSessionFilename(sessionId);
+  if (basename) {
+    try {
+      const projectPath = await resolveNanoProjectDirectory(projectName, sessionId);
+      const legacy = path.join(projectPath, basename);
+      await fs.unlink(legacy);
+      deleted = true;
+    } catch (e) {
+      if (e?.code !== 'ENOENT') {
+        throw e;
+      }
+    }
+  }
+  return deleted;
+}
+
+/** Maps nano-claude-code session.json (title, messages[]) to Dr. Claw chat message shape. */
+function nanoSessionJsonToMessages(data) {
+  const rawMessages = Array.isArray(data.messages) ? data.messages : [];
+  const savedAt = data.saved_at || '';
+  const out = [];
+  for (const m of rawMessages) {
+    const role = m.role;
+    if (role !== 'user' && role !== 'assistant') {
+      continue;
+    }
+    const text = extractNanoMessageText(m.content);
+    out.push({
+      type: 'message',
+      role,
+      content: text || '',
+      timestamp: savedAt,
+    });
+  }
+  return out;
+}
+
 // Get messages for a specific session with pagination support
 async function getSessionMessages(projectName, sessionId, limit = null, offset = 0, provider = 'claude', userId = null) {
   console.log(`[DEBUG] getSessionMessages - project: ${projectName}, session: ${sessionId}, provider: ${provider}`);
@@ -2117,15 +2514,68 @@ async function getSessionMessages(projectName, sessionId, limit = null, offset =
     }
   }
 
-  const projectDir = path.join(os.homedir(), '.claude', 'projects', projectName);
+  if (String(provider || '').toLowerCase() === 'nano') {
+    console.log('[DEBUG] Reading Nano Claude Code session file');
+    try {
+      const nanoPath = await findNanoSessionStoragePath(projectName, sessionId);
+      if (!nanoPath) {
+        return limit === null ? [] : { messages: [], total: 0, hasMore: false };
+      }
+      const raw = await fs.readFile(nanoPath, 'utf-8');
+      const data = JSON.parse(raw);
+      const messages = nanoSessionJsonToMessages(data);
+      console.log(`[DEBUG] Found ${messages.length} messages in Nano session file at ${nanoPath}`);
+      const total = messages.length;
+      if (limit === null) {
+        return messages;
+      }
+      const startIndex = Math.max(0, total - offset - limit);
+      const endIndex = total - offset;
+      return {
+        messages: messages.slice(startIndex, endIndex),
+        total,
+        hasMore: startIndex > 0,
+        offset,
+        limit,
+      };
+    } catch (e) {
+      console.warn(`Could not read Nano session ${sessionId}:`, e.message);
+      return limit === null ? [] : { messages: [], total: 0, hasMore: false };
+    }
+  }
+
+  const projectDirs = await resolveClaudeProjectDirs(projectName, null, { sessionId });
 
   try {
-    const files = await fs.readdir(projectDir);
+    const jsonlFilePaths = [];
     // agent-*.jsonl files contain subagent tool history, handled separately below
-    const jsonlFiles = files.filter(file => file.endsWith('.jsonl') && !file.startsWith('agent-'));
-    const agentFiles = files.filter(file => file.endsWith('.jsonl') && file.startsWith('agent-'));
+    const agentFileMap = new Map();
 
-    if (jsonlFiles.length === 0) {
+    for (const projectDir of projectDirs) {
+      let files;
+      try {
+        files = await fs.readdir(projectDir);
+      } catch (err) {
+        if (err.code === 'ENOENT') {
+          continue;
+        }
+        throw err;
+      }
+      for (const file of files) {
+        if (!file.endsWith('.jsonl')) {
+          continue;
+        }
+        if (file.startsWith('agent-')) {
+          if (!agentFileMap.has(file)) {
+            agentFileMap.set(file, path.join(projectDir, file));
+          }
+        } else {
+          jsonlFilePaths.push(path.join(projectDir, file));
+        }
+      }
+    }
+
+    if (jsonlFilePaths.length === 0) {
       return { messages: [], total: 0, hasMore: false };
     }
 
@@ -2133,8 +2583,7 @@ async function getSessionMessages(projectName, sessionId, limit = null, offset =
     const agentToolsCache = new Map();
 
     // Process all JSONL files to find messages for this session
-    for (const file of jsonlFiles) {
-      const jsonlFile = path.join(projectDir, file);
+    for (const jsonlFile of jsonlFilePaths) {
       const fileStream = fsSync.createReadStream(jsonlFile);
       const rl = readline.createInterface({
         input: fileStream,
@@ -2164,9 +2613,8 @@ async function getSessionMessages(projectName, sessionId, limit = null, offset =
     }
 
     for (const agentId of agentIds) {
-      const agentFileName = `agent-${agentId}.jsonl`;
-      if (agentFiles.includes(agentFileName)) {
-        const agentFilePath = path.join(projectDir, agentFileName);
+      const agentFilePath = agentFileMap.get(`agent-${agentId}.jsonl`);
+      if (agentFilePath) {
         const tools = await parseAgentTools(agentFilePath);
         agentToolsCache.set(agentId, tools);
       }
@@ -2336,17 +2784,56 @@ async function deleteSession(projectName, sessionId, provider = 'claude') {
     throw new Error(`Local GPU session ${sessionId} not found in file system or index`);
   }
 
-  const projectDir = path.join(os.homedir(), '.claude', 'projects', projectName);
+  if (String(provider || '').toLowerCase() === 'nano') {
+    if (!safeNanoSessionFilename(sessionId)) {
+      throw new Error('Invalid Nano session id');
+    }
+    let deletedFile = false;
+    try {
+      deletedFile = await unlinkNanoSessionFilesEverywhere(projectName, sessionId);
+    } catch (e) {
+      console.error(`[Nano] Failed to delete session ${sessionId}:`, e.message);
+      throw new Error(`Failed to delete Nano session: ${e.message}`);
+    }
+
+    const deletedIndex = indexedSession?.provider === 'nano' || deletedFile;
+    if (deletedIndex) {
+      sessionDb.deleteSession(sessionId);
+    }
+
+    if (deletedFile || deletedIndex) {
+      console.log(`[Nano] Deleted session ${sessionId}${deletedFile ? ' (removed session file if present)' : ' from index only'}`);
+      return true;
+    }
+
+    throw new Error(`Nano session ${sessionId} not found in file system or index`);
+  }
+
+  const projectDirs = await resolveClaudeProjectDirs(projectName);
 
   try {
-    const files = await fs.readdir(projectDir);
-    const jsonlFiles = files.filter(file => file.endsWith('.jsonl'));
+    const jsonlFiles = [];
+    for (const projectDir of projectDirs) {
+      let files;
+      try {
+        files = await fs.readdir(projectDir);
+      } catch (err) {
+        if (err.code === 'ENOENT') {
+          continue;
+        }
+        throw err;
+      }
+      for (const file of files) {
+        if (file.endsWith('.jsonl')) {
+          jsonlFiles.push(path.join(projectDir, file));
+        }
+      }
+    }
 
     let matchedFiles = 0;
     let removedEntries = 0;
 
-    for (const file of jsonlFiles) {
-      const jsonlFile = path.join(projectDir, file);
+    for (const jsonlFile of jsonlFiles) {
       const content = await fs.readFile(jsonlFile, 'utf8');
       const lines = content.split('\n').filter(line => line.trim());
       let fileRemovedEntries = 0;
@@ -2392,7 +2879,7 @@ async function deleteSession(projectName, sessionId, provider = 'claude') {
   } catch (error) {
     if (error?.code === 'ENOENT' && indexedSession?.provider === 'claude') {
       sessionDb.deleteSession(sessionId);
-      console.log(`[Claude] Deleted session ${sessionId} from index only; project directory missing: ${projectDir}`);
+      console.log(`[Claude] Deleted session ${sessionId} from index only; session file missing for project ${projectName}`);
       return true;
     }
     console.error(`Error deleting session ${sessionId} from project ${projectName}:`, error);
@@ -2625,8 +3112,11 @@ async function deleteTrashedProject(projectName, mode = 'logical', userId = null
     }
 
     try {
-      const projectDir = path.join(os.homedir(), '.claude', 'projects', projectName);
-      await fs.rm(projectDir, { recursive: true, force: true });
+      const projectDirs = await resolveClaudeProjectDirs(projectName, trashMeta.originalPath || null);
+      for (const projectDir of projectDirs) {
+        await fs.rm(projectDir, { recursive: true, force: true });
+      }
+      invalidateClaudeDirIndex();
     } catch (err) {
       console.warn(`Failed to delete Claude project dir for ${projectName}:`, err.message);
     }
@@ -2660,123 +3150,12 @@ async function deleteTrashedProject(projectName, mode = 'logical', userId = null
 }
 
 /**
- * Create .claude, .agents, .cursor and their skills subdirs in the project,
- * and symlink each Dr. Claw skill directory into those skills subdirs.
- * Also creates pipeline folders: Survey, Ideation, Experiment, Publication, Promotion.
+ * Create the pipeline folders, instance.json and agent templates in a project,
+ * then link the skills enabled for it into .claude, .agents, .cursor and
+ * .gemini skills subdirs (see utils/skillDefaults.js). Runs before every agent
+ * turn, so changes to the enabled set apply on the next turn.
  * Failures are logged but do not throw (project add still succeeds).
  */
-async function collectSkillDirs(baseDir) {
-  const results = []; // { name, absolutePath }
-
-  async function walk(dir) {
-    const entries = await fs.readdir(dir, { withFileTypes: true });
-    const hasSkillMd = entries.some(e => e.isFile() && e.name === 'SKILL.md');
-    if (hasSkillMd) {
-      results.push({ name: path.basename(dir), absolutePath: dir });
-      return; // Don't recurse deeper into a skill directory
-    }
-    for (const entry of entries) {
-      if (entry.isDirectory() && !entry.name.startsWith('.')) {
-        await walk(path.join(dir, entry.name));
-      }
-    }
-  }
-
-  await walk(baseDir);
-  return results;
-}
-
-/**
- * Load the set of core (platform-native) skill names from skill-tag-mapping.json.
- * Returns a Set of skill directory names that are considered "core pipeline" skills.
- */
-function getCoreSkillNames() {
-  try {
-    const mappingPath = path.join(DRCLAW_SKILLS_DIR, 'skill-tag-mapping.json');
-    const raw = fsSync.readFileSync(mappingPath, 'utf8');
-    const mapping = JSON.parse(raw);
-    const names = new Set(mapping.platformNativeSkills || []);
-    // inno-pipeline-planner is always core but not in platformNativeSkills
-    names.add('inno-pipeline-planner');
-    // bioinformatics-init-analysis resolves to dir name 'init-analysis' via collectSkillDirs
-    names.add('init-analysis');
-    return names;
-  } catch {
-    return new Set();
-  }
-}
-
-/**
- * Generate a compact skills-index.md for the .agents/skills/ directory.
- * Reads YAML frontmatter (name, description) from each SKILL.md and produces
- * a markdown table grouped by Core Pipeline Skills vs Library Skills.
- *
- * @param {Array<{name: string, absolutePath: string}>} skillDirs
- * @returns {string} Markdown content for skills-index.md
- */
-async function generateSkillsIndex(skillDirs) {
-  const matter = (await import('gray-matter')).default;
-  const coreNames = getCoreSkillNames();
-
-  const coreSkills = [];
-  const librarySkills = [];
-
-  for (const { name, absolutePath } of skillDirs) {
-    const skillMdPath = path.join(absolutePath, 'SKILL.md');
-    let skillName = name;
-    let description = '';
-    try {
-      const content = await fs.readFile(skillMdPath, 'utf8');
-      const { data } = matter(content);
-      if (data.name) skillName = data.name;
-      if (data.description) {
-        // Collapse newlines (YAML block scalars) and escape pipe chars for markdown tables
-        const cleaned = data.description.replace(/[\r\n]+/g, ' ').replace(/\|/g, '/').trim();
-        description = cleaned.length > 120
-          ? cleaned.slice(0, 117) + '...'
-          : cleaned;
-      }
-    } catch {
-      // Skip skills with unreadable SKILL.md
-      continue;
-    }
-
-    const entry = { dirName: name, skillName, description };
-    if (coreNames.has(name)) {
-      coreSkills.push(entry);
-    } else {
-      librarySkills.push(entry);
-    }
-  }
-
-  coreSkills.sort((a, b) => a.dirName.localeCompare(b.dirName));
-  librarySkills.sort((a, b) => a.dirName.localeCompare(b.dirName));
-
-  const lines = [
-    '# Skills Index',
-    '',
-    '> **Do NOT read all SKILL.md files at once.** Use this index to find the right skill, then read only that one.',
-    '',
-    '## Core Pipeline Skills',
-    '',
-    '| Skill | Path | Description |',
-    '|-------|------|-------------|',
-  ];
-  for (const s of coreSkills) {
-    lines.push(`| ${s.skillName} | \`.agents/skills/${s.dirName}/SKILL.md\` | ${s.description} |`);
-  }
-
-  lines.push('', '## Library Skills', '');
-  lines.push('| Skill | Path | Description |');
-  lines.push('|-------|------|-------------|');
-  for (const s of librarySkills) {
-    lines.push(`| ${s.skillName} | \`.agents/skills/library/${s.dirName}/SKILL.md\` | ${s.description} |`);
-  }
-
-  lines.push('');
-  return lines.join('\n');
-}
-
 async function ensureProjectSkillLinks(projectPath) {
   try {
     for (const dir of PROJECT_PIPELINE_FOLDERS) {
@@ -2869,80 +3248,36 @@ async function ensureProjectSkillLinks(projectPath) {
   }
 
   try {
-    const skillDirs = await collectSkillDirs(DRCLAW_SKILLS_DIR);
+    const userSkillsDir = getUserSkillsDir();
+    // Bundled skills and the user's own skills; a user skill wins on a name clash.
+    const skillDirs = await collectAllSkillDirs({ bundledDir: DRCLAW_SKILLS_DIR, userDir: userSkillsDir });
     if (skillDirs.length === 0) return;
 
-    // Warn about name collisions
-    const seen = new Map();
-    for (const skill of skillDirs) {
-      if (seen.has(skill.name)) {
-        console.warn(`[projects] Skill name collision: "${skill.name}" found at both ${seen.get(skill.name)} and ${skill.absolutePath}`);
-      } else {
-        seen.set(skill.name, skill.absolutePath);
-      }
+    const skillNames = skillDirs.map((skill) => skill.name);
+    let enabledNames;
+    try {
+      const { states } = await resolveProjectSkillStates({
+        skillNames,
+        skillsDir: DRCLAW_SKILLS_DIR,
+        userSkillNames: skillDirs.filter((skill) => skill.source === 'user').map((skill) => skill.name),
+        projectPath,
+      });
+      enabledNames = new Set(states.filter((state) => state.enabled).map((state) => state.name));
+    } catch (err) {
+      // Never unlink skills because the settings could not be read.
+      console.error('[projects] Failed to read skill defaults, linking every skill:', err.message);
+      enabledNames = new Set(skillNames);
     }
 
-    const coreNames = getCoreSkillNames();
-
-    for (const dir of PROJECT_SKILL_FOLDERS) {
-      const skillsSubdir = path.join(projectPath, dir, 'skills');
-      const isAgents = dir === '.agents';
-      try {
-        await fs.mkdir(skillsSubdir, { recursive: true });
-        if (isAgents) {
-          await fs.mkdir(path.join(skillsSubdir, 'library'), { recursive: true });
-        }
-      } catch (err) {
-        console.error(`[projects] Failed to create ${dir}/skills:`, err.message);
-        continue;
-      }
-
-      for (const { name, absolutePath } of skillDirs) {
-        // For .agents/: core skills at top level, library skills under library/
-        const linkPath = isAgents && !coreNames.has(name)
-          ? path.join(skillsSubdir, 'library', name)
-          : path.join(skillsSubdir, name);
-        try {
-          try {
-            await fs.unlink(linkPath);
-          } catch (_) {
-            // ignore if not exists or not a symlink
-          }
-          // Clean up stale top-level symlink when migrating library skills into library/
-          if (isAgents && !coreNames.has(name)) {
-            try { await fs.unlink(path.join(skillsSubdir, name)); } catch (_) {}
-          }
-          await fs.symlink(absolutePath, linkPath, 'dir');
-        } catch (err) {
-          console.error(`[projects] Failed to symlink ${name} in ${dir}/skills:`, err.message);
-        }
-      }
-
-      // Write the skills index for .agents/ so Codex can discover skills lazily
-      if (isAgents) {
-        try {
-          const indexContent = await generateSkillsIndex(skillDirs);
-          await fs.writeFile(path.join(skillsSubdir, 'skills-index.md'), indexContent, 'utf8');
-        } catch (err) {
-          console.error('[projects] Failed to write skills-index.md:', err.message);
-        }
-      }
-
-      // Symlink JSON config files from Dr. Claw root into each project skills folder
-      for (const jsonFile of ['skill-tag-mapping.json', 'stage-skill-map.json']) {
-        const srcJson = path.join(DRCLAW_SKILLS_DIR, jsonFile);
-        const destJson = path.join(skillsSubdir, jsonFile);
-        try {
-          await fs.access(srcJson);
-          try { await fs.unlink(destJson); } catch (_) {}
-          await fs.symlink(srcJson, destJson, 'file');
-        } catch (err) {
-          if (err.code !== 'ENOENT') {
-            console.error(`[projects] Failed to symlink ${jsonFile} in ${dir}/skills:`, err.message);
-          }
-        }
-      }
-    }
+    await syncProjectSkillLinks({
+      projectPath,
+      skillsRoot: DRCLAW_SKILLS_DIR,
+      skillsRoots: [userSkillsDir],
+      skillDirs,
+      enabledNames,
+      coreNames: readSkillManifest(DRCLAW_SKILLS_DIR).coreNames,
+      folders: PROJECT_SKILL_FOLDERS,
+    });
   } catch (err) {
     console.error('[projects] ensureProjectSkillLinks failed:', err.message);
   }
@@ -3408,7 +3743,20 @@ async function normalizeComparablePath(inputPath) {
   }
 
   const resolved = path.resolve(normalized);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+
+  // Resolve symlinks so paths compare by canonical identity. Codex sessions for
+  // non-ASCII projects are recorded under an ASCII shadow symlink (see
+  // utils/codexWorkingDir.js); realpath maps that back to the real project dir
+  // so the session still associates correctly. Best-effort: paths that don't
+  // exist (e.g. deleted projects) fall back to the lexically resolved path.
+  let canonical = resolved;
+  try {
+    canonical = await fs.realpath(resolved);
+  } catch (_) {
+    // keep `resolved`
+  }
+
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
 
 async function findCodexJsonlFiles(dir) {
@@ -3431,7 +3779,90 @@ async function findCodexJsonlFiles(dir) {
   return files;
 }
 
-async function buildCodexSessionsIndex() {
+/**
+ * Per-file memo for the Codex session index.
+ *
+ * Without this, every scan re-read and JSON.parse'd every line of every session
+ * transcript under ~/.codex/sessions. That directory only grows: on a
+ * regular user it reached 577 files / 10 GB, where one scan measured ~30s and
+ * re-ran at least every CODEX_SYNC_COOLDOWN_MS. Because getProjects() awaited
+ * the scan, /api/projects inherited that latency and the app spent most of its
+ * time inside a scan — which is what users saw as lag, "loading" that never
+ * finished, and new sessions that could not be created.
+ *
+ * With the memo the same directory re-scans in ~11ms.
+ *
+ * Entries key on (ino, size, mtimeMs). Session transcripts are append-only, so
+ * when only the size grows we resume the fold from `consumedBytes` and parse
+ * just the new tail. Anything else (shrink, inode change, clock going
+ * backwards) falls back to a full re-parse.
+ */
+const codexSessionFileCache = new Map();
+const CODEX_SESSION_CACHE_MAX_ENTRIES = 20_000;
+let codexSessionsIndexInFlight = null;
+
+function resetCodexSessionFileCache() {
+  codexSessionFileCache.clear();
+}
+
+async function readCodexSessionFileCached(filePath, stats) {
+  const cached = codexSessionFileCache.get(filePath);
+  const sameInode = Boolean(cached) && (cached.ino === undefined || cached.ino === stats.ino);
+
+  if (sameInode && stats.size === cached.size && stats.mtimeMs === cached.mtimeMs) {
+    return cached.result;
+  }
+
+  // Resume only on strict growth. A rewrite that happens to land on the same
+  // byte count is not an append: treating it as one would keep the stale prefix
+  // folded into the accumulator and skip the new content entirely.
+  const appendOnlyGrowth = sameInode
+    && stats.size > cached.size
+    && cached.consumedBytes <= stats.size;
+
+  // Fold into a copy, not the cached accumulator. If the read throws part-way
+  // the cache entry must stay consistent with its recorded `consumedBytes`;
+  // otherwise the next scan would resume from the old offset over state that had
+  // already advanced, double-counting messages.
+  const state = appendOnlyGrowth ? { ...cached.state } : createCodexSessionParseState();
+  const startOffset = appendOnlyGrowth ? cached.consumedBytes : 0;
+
+  const { consumedBytes, trailingLine } = await readJsonlLinesFrom(filePath, startOffset, (line) => {
+    applyCodexSessionLine(state, line);
+  });
+
+  // A final record with no terminating newline still belongs in the answer, but
+  // must not enter the persisted accumulator — the next resume re-reads those
+  // bytes and would otherwise count them twice.
+  let resultState = state;
+  if (trailingLine) {
+    resultState = { ...state };
+    applyCodexSessionLine(resultState, trailingLine);
+  }
+
+  const result = finalizeCodexSessionParseState(resultState, filePath);
+
+  if (codexSessionFileCache.size >= CODEX_SESSION_CACHE_MAX_ENTRIES && !codexSessionFileCache.has(filePath)) {
+    // Bounded LRU-ish eviction: drop the oldest insertion.
+    const oldestKey = codexSessionFileCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      codexSessionFileCache.delete(oldestKey);
+    }
+  }
+
+  codexSessionFileCache.set(filePath, {
+    ino: stats.ino,
+    size: stats.size,
+    mtimeMs: stats.mtimeMs,
+    consumedBytes,
+    state,
+    result
+  });
+
+  return result;
+}
+
+async function buildCodexSessionsIndexUncached() {
   const codexSessionsDir = path.join(os.homedir(), '.codex', 'sessions');
   const sessionsByProject = new Map();
 
@@ -3442,15 +3873,37 @@ async function buildCodexSessionsIndex() {
   }
 
   const jsonlFiles = await findCodexJsonlFiles(codexSessionsDir);
+  const liveFiles = new Set(jsonlFiles);
+
+  // Drop memo entries for transcripts that were deleted or moved.
+  for (const cachedPath of codexSessionFileCache.keys()) {
+    if (!liveFiles.has(cachedPath)) {
+      codexSessionFileCache.delete(cachedPath);
+    }
+  }
+
+  // realpath() is a syscall per session and most sessions in a directory share
+  // the same cwd, so memoize it for the duration of one scan.
+  const normalizedPathCache = new Map();
+  const normalizeCwd = async (cwd) => {
+    if (!cwd) return '';
+    if (normalizedPathCache.has(cwd)) {
+      return normalizedPathCache.get(cwd);
+    }
+    const normalized = await normalizeComparablePath(cwd);
+    normalizedPathCache.set(cwd, normalized);
+    return normalized;
+  };
 
   for (const filePath of jsonlFiles) {
     try {
-      const sessionData = await parseCodexSessionFile(filePath);
+      const stats = await fs.stat(filePath);
+      const sessionData = await readCodexSessionFileCached(filePath, stats);
       if (!sessionData || !sessionData.id) {
         continue;
       }
 
-      const normalizedProjectPath = await normalizeComparablePath(sessionData.cwd);
+      const normalizedProjectPath = await normalizeCwd(sessionData.cwd);
       if (!normalizedProjectPath) {
         continue;
       }
@@ -3482,6 +3935,25 @@ async function buildCodexSessionsIndex() {
   }
 
   return sessionsByProject;
+}
+
+/**
+ * Build the Codex session index, collapsing concurrent callers onto one scan.
+ *
+ * getProjects(), getCodexSessions() and the filesystem watcher can all ask for
+ * the index at once; without this guard a cold start would run the same
+ * multi-GB walk several times in parallel.
+ */
+async function buildCodexSessionsIndex() {
+  if (codexSessionsIndexInFlight) {
+    return codexSessionsIndexInFlight;
+  }
+
+  codexSessionsIndexInFlight = buildCodexSessionsIndexUncached().finally(() => {
+    codexSessionsIndexInFlight = null;
+  });
+
+  return codexSessionsIndexInFlight;
 }
 
 // Fetch Codex sessions for a given project path
@@ -3551,90 +4023,87 @@ async function getCodexSessions(projectPath, options = {}) {
   }
 }
 
-// Parse a Codex session JSONL file to extract metadata
-async function parseCodexSessionFile(filePath) {
+// Metadata extraction from a Codex session JSONL is a pure fold over its lines,
+// which is what lets buildCodexSessionsIndex() resume a partially-read file
+// instead of re-parsing it. Keep applyCodexSessionLine() free of any state that
+// is not carried in the accumulator, or incremental reads will drift from full
+// reads.
+function createCodexSessionParseState() {
+  return {
+    sessionMeta: null,
+    lastTimestamp: null,
+    lastUserMessage: null,
+    messageCount: 0,
+    detectedSessionMode: null
+  };
+}
+
+function applyCodexSessionLine(state, line) {
+  let entry;
   try {
-    const fileStream = fsSync.createReadStream(filePath);
-    const rl = readline.createInterface({
-      input: fileStream,
-      crlfDelay: Infinity
-    });
+    entry = JSON.parse(line);
+  } catch (parseError) {
+    // Skip malformed lines
+    return;
+  }
 
-    let sessionMeta = null;
-    let lastTimestamp = null;
-    let lastUserMessage = null;
-    let messageCount = 0;
-    let detectedSessionMode = null;
+  // Track timestamp
+  if (entry.timestamp) {
+    state.lastTimestamp = entry.timestamp;
+  }
 
-    for await (const line of rl) {
-      if (line.trim()) {
-        try {
-          const entry = JSON.parse(line);
+  // Extract session metadata
+  if (entry.type === 'session_meta' && entry.payload) {
+    state.sessionMeta = {
+      id: entry.payload.id,
+      cwd: entry.payload.cwd,
+      model: entry.payload.model || entry.payload.model_provider,
+      timestamp: entry.timestamp,
+      git: entry.payload.git
+    };
+  }
 
-          // Track timestamp
-          if (entry.timestamp) {
-            lastTimestamp = entry.timestamp;
-          }
+  // Count messages and extract user messages for summary
+  if (entry.type === 'event_msg' && entry.payload?.type === 'user_message') {
+    state.messageCount++;
+    if (entry.payload.message) {
+      const modeFromMessage = extractSessionModeFromText(entry.payload.message);
+      if (modeFromMessage) {
+        state.detectedSessionMode = modeFromMessage;
+      }
 
-          // Extract session metadata
-          if (entry.type === 'session_meta' && entry.payload) {
-            sessionMeta = {
-              id: entry.payload.id,
-              cwd: entry.payload.cwd,
-              model: entry.payload.model || entry.payload.model_provider,
-              timestamp: entry.timestamp,
-              git: entry.payload.git
-            };
-          }
-
-          // Count messages and extract user messages for summary
-          if (entry.type === 'event_msg' && entry.payload?.type === 'user_message') {
-            messageCount++;
-            if (entry.payload.message) {
-              const modeFromMessage = extractSessionModeFromText(entry.payload.message);
-              if (modeFromMessage) {
-                detectedSessionMode = modeFromMessage;
-              }
-
-              const cleanedUserMessage = stripInternalContextPrefix(entry.payload.message, false);
-              if (cleanedUserMessage && !isCodexSystemPromptContent(cleanedUserMessage)) {
-                if (!detectedSessionMode) {
-                  detectedSessionMode = inferSessionModeFromUserMessage(cleanedUserMessage);
-                }
-                lastUserMessage = cleanedUserMessage;
-              }
-            }
-          }
-
-          if (entry.type === 'response_item' && entry.payload?.type === 'message' && entry.payload.role === 'assistant') {
-            messageCount++;
-          }
-
-        } catch (parseError) {
-          // Skip malformed lines
+      const cleanedUserMessage = stripInternalContextPrefix(entry.payload.message, false);
+      if (cleanedUserMessage && !isCodexSystemPromptContent(cleanedUserMessage)) {
+        if (!state.detectedSessionMode) {
+          state.detectedSessionMode = inferSessionModeFromUserMessage(cleanedUserMessage);
         }
+        state.lastUserMessage = cleanedUserMessage;
       }
     }
+  }
 
-    if (sessionMeta) {
-      return {
-        ...sessionMeta,
-        timestamp: lastTimestamp || sessionMeta.timestamp,
-        mode: detectedSessionMode || 'research',
-        summary: lastUserMessage ?
-          (lastUserMessage.length > 50 ? lastUserMessage.substring(0, 50) + '...' : lastUserMessage) :
-          'Codex Session',
-        messageCount
-      };
-    }
-
-    return null;
-
-  } catch (error) {
-    console.error('Error parsing Codex session file:', error);
-    return null;
+  if (entry.type === 'response_item' && entry.payload?.type === 'message' && entry.payload.role === 'assistant') {
+    state.messageCount++;
   }
 }
+
+function finalizeCodexSessionParseState(state, filePath) {
+  if (!state?.sessionMeta) {
+    return null;
+  }
+
+  return {
+    ...state.sessionMeta,
+    timestamp: state.lastTimestamp || state.sessionMeta.timestamp,
+    mode: state.detectedSessionMode || 'research',
+    summary: state.lastUserMessage
+      ? (state.lastUserMessage.length > 50 ? state.lastUserMessage.substring(0, 50) + '...' : state.lastUserMessage)
+      : 'Codex Session',
+    messageCount: state.messageCount,
+    filePath
+  };
+}
+
 
 /**
  * Detect system prompt / instruction content in Codex messages
@@ -3654,37 +4123,97 @@ function isCodexSystemPromptContent(text) {
   return false;
 }
 
+// A Codex transcript opens with its session_meta record, so the id is available
+// without reading the body. Scan a few lines rather than exactly one so a stray
+// leading record cannot hide it.
+const CODEX_HEADER_SCAN_LINES = 5;
+
+async function readCodexSessionIdFromHeader(filePath) {
+  let sessionId = null;
+  let seen = 0;
+
+  try {
+    await readJsonlLinesFrom(filePath, 0, (line) => {
+      if (sessionId || seen >= CODEX_HEADER_SCAN_LINES) {
+        return;
+      }
+      seen += 1;
+      try {
+        const entry = JSON.parse(line);
+        if (entry?.type === 'session_meta' && entry.payload?.id) {
+          sessionId = entry.payload.id;
+        }
+      } catch (_) {
+        // Skip malformed lines
+      }
+    });
+  } catch (_) {
+    return null;
+  }
+
+  return sessionId;
+}
+
+/**
+ * Locate the transcript file backing a Codex session id.
+ *
+ * Codex normally encodes the session id in the filename, so the basename check
+ * resolves almost every lookup. Both fallbacks used to re-parse every transcript
+ * in the tree end to end, which on a large history stalled every session open
+ * and delete for many seconds.
+ *
+ * The first fallback reads the memoized session index. The second exists
+ * because that index is keyed by project and therefore drops sessions whose
+ * `cwd` is missing or no longer resolvable — those sessions must still be
+ * openable and deletable, so match them on the session_meta header instead of
+ * folding the whole file.
+ */
+async function findCodexSessionFilePath(sessionId) {
+  if (!sessionId) {
+    return null;
+  }
+
+  const codexSessionsDir = path.join(os.homedir(), '.codex', 'sessions');
+  const jsonlFiles = await findCodexJsonlFiles(codexSessionsDir);
+
+  for (const filePath of jsonlFiles) {
+    if (!path.basename(filePath).includes(sessionId)) {
+      continue;
+    }
+    // A filename can merely *contain* the id, and callers act destructively on
+    // what we return (deleteCodexSession unlinks it). Confirm against the
+    // session_meta header, which costs a handful of lines. A transcript whose
+    // header cannot be read is still accepted, matching the long-standing
+    // filename-only behaviour; only a definite mismatch is rejected.
+    const headerId = await readCodexSessionIdFromHeader(filePath);
+    if (headerId === null || headerId === sessionId) {
+      return filePath;
+    }
+  }
+
+  const sessionsByProject = await buildCodexSessionsIndex();
+  for (const sessions of sessionsByProject.values()) {
+    const match = sessions.find((session) => session.id === sessionId);
+    if (match?.filePath) {
+      return match.filePath;
+    }
+  }
+
+  for (const filePath of jsonlFiles) {
+    if (await readCodexSessionIdFromHeader(filePath) === sessionId) {
+      return filePath;
+    }
+  }
+
+  return null;
+}
+
 // Get messages for a specific Codex session
 async function getCodexSessionMessages(sessionId, limit = null, offset = 0) {
   try {
     const codexSessionsDir = path.join(os.homedir(), '.codex', 'sessions');
 
-    const findSessionFileByMetadata = async () => {
-      const jsonlFiles = await findCodexJsonlFiles(codexSessionsDir);
-
-      let filenameMatch = null;
-      for (const filePath of jsonlFiles) {
-        if (path.basename(filePath).includes(sessionId)) {
-          filenameMatch = filePath;
-          break;
-        }
-      }
-
-      if (filenameMatch) {
-        return filenameMatch;
-      }
-
-      for (const filePath of jsonlFiles) {
-        const sessionData = await parseCodexSessionFile(filePath);
-        if (sessionData?.id === sessionId) {
-          return filePath;
-        }
-      }
-
-      return null;
-    };
-
-    const sessionFilePath = await findSessionFileByMetadata();
+    const sessionFilePath = await findCodexSessionFilePath(sessionId);
 
     if (!sessionFilePath) {
       console.warn(`Codex session file not found for session ${sessionId}`);
@@ -3953,13 +4482,10 @@ async function deleteCodexSession(sessionId) {
     const jsonlFiles = await findJsonlFiles(codexSessionsDir);
     let deletedFile = false;
 
-    for (const filePath of jsonlFiles) {
-      const sessionData = await parseCodexSessionFile(filePath);
-      if (sessionData && sessionData.id === sessionId) {
-        await fs.unlink(filePath);
-        deletedFile = true;
-        break;
-      }
+    const matchedFilePath = await findCodexSessionFilePath(sessionId);
+    if (matchedFilePath && jsonlFiles.includes(matchedFilePath)) {
+      await fs.unlink(matchedFilePath);
+      deletedFile = true;
     }
 
     const deletedIndex =
@@ -3978,6 +4504,192 @@ async function deleteCodexSession(sessionId) {
     console.error(`Error deleting Codex session ${sessionId}:`, error);
     throw error;
   }
+}
+
+const CONTENT_SEARCH_DEFAULT_LIMIT = 30;
+const CONTENT_SEARCH_MAX_LIMIT = 100;
+const CONTENT_SEARCH_TIME_BUDGET_MS = 4000;
+const CONTENT_SEARCH_MAX_FILE_BYTES = 16 * 1024 * 1024;
+const CONTENT_SEARCH_CONCURRENCY = 4;
+
+/** The projects the sidebar lists for this user, as `{ name, path }`. */
+async function listSearchableProjects(userId = null) {
+  const { projectDb } = await import('./database/db.js');
+  const config = await loadProjectConfig();
+  const visibleWorkspaceRoots = await getVisibleWorkspaceRoots(config._workspacesRoot || null);
+  const projects = [];
+
+  for (const dbEntry of projectDb.getAllProjects(userId || null)) {
+    const projectInfo = config[dbEntry.id];
+    if (isProjectTrashed(projectInfo, dbEntry) || isProjectSuppressed(dbEntry.id, config, projectInfo)) continue;
+    const projectPath = dbEntry.path || projectInfo?.originalPath || null;
+    if (!projectPath) continue;
+    const isManuallyAdded = Boolean(dbEntry.metadata?.manuallyAdded || projectInfo?.manuallyAdded);
+    if (!isManuallyAdded && !await isPathWithinWorkspaceRoots(projectPath, visibleWorkspaceRoots)) continue;
+    projects.push({ name: dbEntry.id, path: projectPath });
+  }
+
+  return projects;
+}
+
+async function statMtime(filePath) {
+  try {
+    return (await fs.stat(filePath)).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Every transcript file to search, newest first. Claude files are listed per
+ * project directory (one file may hold several sessions); the other providers
+ * are found through the session index.
+ */
+async function collectContentSearchFiles(projects) {
+  const { sessionDb } = await import('./database/db.js');
+  const files = [];
+  const seenPaths = new Set();
+  const addFile = (file) => {
+    if (file.mtime === null || seenPaths.has(file.filePath)) return;
+    seenPaths.add(file.filePath);
+    files.push(file);
+  };
+
+  const indexed = sessionDb.getSessionsByProjects(projects.map((project) => project.name));
+  const titles = new Map(indexed.map((session) => [`${session.provider}:${session.id}`, session.display_name || '']));
+
+  await mapWithConcurrency(projects, 6, async (project) => {
+    const claudeDirs = await resolveClaudeProjectDirs(project.name, project.path).catch(() => []);
+    for (const dir of claudeDirs) {
+      let names = [];
+      try {
+        names = await fs.readdir(dir);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        if (!name.endsWith('.jsonl') || name.startsWith('agent-')) continue;
+        const filePath = path.join(dir, name);
+        addFile({ provider: 'claude', projectName: project.name, filePath, sessionId: null, mtime: await statMtime(filePath) });
+      }
+    }
+
+    const codexSessions = await getCodexSessions(project.path, { limit: 0, projectName: project.name }).catch(() => []);
+    for (const session of codexSessions) {
+      if (!session.filePath) continue;
+      addFile({ provider: 'codex', projectName: project.name, filePath: session.filePath, sessionId: session.id, mtime: await statMtime(session.filePath) });
+    }
+  });
+
+  const homeDir = os.homedir();
+  for (const session of indexed) {
+    let filePath = null;
+    const isPlainId = /^[A-Za-z0-9._-]+$/.test(session.id) && !session.id.includes('..');
+    if (!isPlainId) continue;
+    if (session.provider === 'gemini') {
+      filePath = path.join(homeDir, '.gemini', 'sessions', `${session.id}.jsonl`);
+    } else if (session.provider === 'openrouter') {
+      filePath = path.join(homeDir, '.dr-claw', 'openrouter-sessions', `${session.id}.jsonl`);
+    } else if (session.provider === 'local') {
+      filePath = path.join(homeDir, '.dr-claw', 'localgpu-sessions', `${session.id}.jsonl`);
+    } else if (session.provider === 'nano') {
+      filePath = await findNanoSessionStoragePath(session.project_name, session.id);
+    }
+    if (!filePath) continue;
+    addFile({ provider: session.provider, projectName: session.project_name, filePath, sessionId: session.id, mtime: await statMtime(filePath) });
+  }
+
+  files.sort((a, b) => b.mtime - a.mtime);
+  return { files, titles };
+}
+
+async function scanContentSearchFile(file, terms, shouldStop) {
+  const acceptText = file.provider === 'codex' ? (text) => !isCodexSystemPromptContent(text) : undefined;
+
+  if (file.provider === 'nano') {
+    // Nano keeps one JSON document per session rather than JSONL.
+    const stats = await fs.stat(file.filePath);
+    if (stats.size > CONTENT_SEARCH_MAX_FILE_BYTES) return { results: [], truncated: true };
+    const data = JSON.parse(await fs.readFile(file.filePath, 'utf8'));
+    const snippet = matchMessages('nano', Array.isArray(data?.messages) ? data.messages : [], terms);
+    return { results: snippet === null ? [] : [{ sessionId: file.sessionId, snippet }], truncated: false };
+  }
+
+  const stats = await fs.stat(file.filePath);
+  const result = await scanJsonlTranscript(file.filePath, {
+    provider: file.provider,
+    terms,
+    sessionId: file.sessionId,
+    maxBytes: CONTENT_SEARCH_MAX_FILE_BYTES,
+    shouldStop,
+    acceptText,
+  });
+  return { ...result, truncated: result.truncated || stats.size > CONTENT_SEARCH_MAX_FILE_BYTES };
+}
+
+/**
+ * Search the text of the user's and assistant's messages in every session of
+ * the user's projects. Every word of `query` has to occur somewhere in the
+ * session (case-insensitive). Results are newest first.
+ *
+ * Bounded by a result limit and a time budget; `truncated` tells the caller
+ * that some transcripts (or the tail of a huge one) were not searched.
+ */
+async function searchSessionContent(query, { limit = CONTENT_SEARCH_DEFAULT_LIMIT, userId = null, signal = null, timeBudgetMs = CONTENT_SEARCH_TIME_BUDGET_MS } = {}) {
+  const terms = tokenizeSearchQuery(query);
+  const maxResults = Math.min(Math.max(1, Number.parseInt(limit, 10) || CONTENT_SEARCH_DEFAULT_LIMIT), CONTENT_SEARCH_MAX_LIMIT);
+  if (terms.length === 0) {
+    return { results: [], truncated: false };
+  }
+
+  const deadline = Date.now() + timeBudgetMs;
+  const results = [];
+  const seen = new Set();
+  let truncated = false;
+  const isOutOfTime = () => Boolean(signal?.aborted) || Date.now() > deadline;
+  const shouldStop = () => isOutOfTime() || results.length >= maxResults;
+
+  const projects = await listSearchableProjects(userId);
+  const { files, titles } = await collectContentSearchFiles(projects);
+
+  let next = 0;
+  const worker = async () => {
+    while (next < files.length) {
+      if (shouldStop()) {
+        truncated = truncated || isOutOfTime();
+        return;
+      }
+      const file = files[next++];
+      try {
+        const scanned = await scanContentSearchFile(file, terms, shouldStop);
+        truncated = truncated || scanned.truncated;
+        for (const match of scanned.results) {
+          const key = `${file.provider}:${match.sessionId}`;
+          if (seen.has(key) || results.length >= maxResults) continue;
+          seen.add(key);
+          const indexedTitle = titles.get(key) || '';
+          results.push({
+            projectName: file.projectName,
+            sessionId: match.sessionId,
+            provider: file.provider,
+            title: (indexedTitle && !isPlaceholderSessionName(file.provider, indexedTitle) ? indexedTitle : match.title) || indexedTitle,
+            snippet: match.snippet,
+            lastActivity: new Date(file.mtime).toISOString(),
+          });
+        }
+      } catch (error) {
+        console.warn(`[session-search] Skipping ${file.filePath}: ${error.message}`);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: CONTENT_SEARCH_CONCURRENCY }, worker));
+
+  if (next < files.length && !isOutOfTime()) {
+    // Stopped because the result limit was reached.
+    truncated = true;
+  }
+  results.sort((a, b) => b.lastActivity.localeCompare(a.lastActivity));
+  return { results, truncated };
 }
 
 // Get workspace root from project config
@@ -4043,6 +4755,26 @@ async function renameSession(projectName, sessionId, newSummary, provider = 'cla
       console.error(`[Gemini] Failed to rename session ${sessionId}:`, e.message);
       throw new Error(`Failed to rename Gemini session: ${e.message}`);
     }
+  } else if (String(provider || '').toLowerCase() === 'nano') {
+    if (!safeNanoSessionFilename(sessionId)) {
+      throw new Error('Invalid Nano session id');
+    }
+    const nanoPath = await findNanoSessionStoragePath(projectName, sessionId);
+    if (!nanoPath) {
+      throw new Error(`Nano session ${sessionId} file not found`);
+    }
+    try {
+      const raw = await fs.readFile(nanoPath, 'utf-8');
+      const data = JSON.parse(raw);
+      data.title = trimmedSummary;
+      await fs.writeFile(nanoPath, JSON.stringify(data, null, 2), 'utf-8');
+      sessionDb.updateSessionName(sessionId, trimmedSummary);
+      console.log(`[Nano] Renamed session ${sessionId} to "${trimmedSummary}"`);
+      return true;
+    } catch (e) {
+      console.error(`[Nano] Failed to rename session ${sessionId}:`, e.message);
+      throw new Error(`Failed to rename Nano session: ${e.message}`);
+    }
   }
   // 2. Handle Cursor sessions (SQLite)
   else if (provider === 'cursor') {
@@ -4079,27 +4811,30 @@ async function renameSession(projectName, sessionId, newSummary, provider = 'cla
   }
   // 3. Handle Claude sessions (JSONL)
   else {
-    const projectDir = path.join(os.homedir(), '.claude', 'projects', projectName);
+    const projectDirs = await resolveClaudeProjectDirs(projectName);
 
     try {
-      // Check if project directory exists first
-      try {
-        await fs.access(projectDir);
-      } catch (e) {
-        console.error(`[Claude] Project directory not found: ${projectDir}`);
-        throw new Error(`Claude project directory not found: ${projectName}`);
+      const jsonlFiles = [];
+      for (const projectDir of projectDirs) {
+        let files;
+        try {
+          files = await fs.readdir(projectDir);
+        } catch (e) {
+          continue;
+        }
+        for (const file of files) {
+          if (file.endsWith('.jsonl') && !file.startsWith('agent-')) {
+            jsonlFiles.push(path.join(projectDir, file));
+          }
+        }
       }
-
-      const files = await fs.readdir(projectDir);
-      const jsonlFiles = files.filter(file => file.endsWith('.jsonl') && !file.startsWith('agent-'));
 
       if (jsonlFiles.length === 0) {
         throw new Error('No session files found for this project');
       }
 
       // Check all JSONL files to find which one contains the session
-      for (const file of jsonlFiles) {
-        const jsonlFile = path.join(projectDir, file);
+      for (const jsonlFile of jsonlFiles) {
         const content = await fs.readFile(jsonlFile, 'utf8');
         const lines = content.split('\n').filter(line => line.trim());
 
@@ -4156,7 +4891,13 @@ export {
   loadProjectConfig,
   saveProjectConfig,
   extractProjectDirectory,
+  resolveClaudeProjectDirs,
   clearProjectDirectoryCache,
+  warmClaudeProjectIndex,
+  flushClaudeCwdCache,
+  projectsEvents,
+  buildCodexSessionsIndex,
+  resetCodexSessionFileCache,
   getCodexSessions,
   getGeminiSessions,
   getCodexSessionMessages,
@@ -4168,5 +4909,6 @@ export {
   reconcileLocalGPUSessionIndex,
   ensureProjectSkillLinks,
   getWorkspaceRootFromConfig,
+  searchSessionContent,
   setWorkspaceRootInConfig
 };

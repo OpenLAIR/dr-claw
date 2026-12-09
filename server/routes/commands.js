@@ -5,6 +5,9 @@ import { fileURLToPath } from 'url';
 import os from 'os';
 import matter from 'gray-matter';
 import { CLAUDE_MODELS, CURSOR_MODELS, CODEX_MODELS } from '../../shared/modelConstants.js';
+import { getModelsForProvider } from '../utils/harnessModelDiscovery.js';
+
+const MODEL_COMMAND_DISCOVERY_TIMEOUT_MS = 3000;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -126,6 +129,12 @@ const builtInCommands = [
     description: 'Rewind the conversation to a previous state',
     namespace: 'builtin',
     metadata: { type: 'builtin' }
+  },
+  {
+    name: '/btw',
+    description: 'Ask a quick side question in an overlay (does not add to chat history)',
+    namespace: 'builtin',
+    metadata: { type: 'builtin' }
   }
 ];
 
@@ -183,11 +192,23 @@ Custom commands can be created in:
   },
 
   '/model': async (args, context) => {
-    // Read available models from centralized constants
+    // Ask each harness for its live list, falling back to the built-in
+    // constants. Without this, /model would keep offering models a CLI has
+    // retired while hiding ones it just shipped.
+    // A slash command is interactive, so cap the CLI probes well below the
+    // default discovery timeout: a hung CLI should degrade to the built-in
+    // list quickly rather than make /model feel frozen. (A missing binary
+    // already fails instantly with ENOENT.)
+    const [claude, cursor, codex] = await Promise.all([
+      getModelsForProvider('claude', { timeoutMs: MODEL_COMMAND_DISCOVERY_TIMEOUT_MS }),
+      getModelsForProvider('cursor'),
+      getModelsForProvider('codex', { timeoutMs: MODEL_COMMAND_DISCOVERY_TIMEOUT_MS }),
+    ]);
+
     const availableModels = {
-      claude: CLAUDE_MODELS.OPTIONS.map(o => o.value),
-      cursor: CURSOR_MODELS.OPTIONS.map(o => o.value),
-      codex: CODEX_MODELS.OPTIONS.map(o => o.value)
+      claude: claude.options.map(o => o.value),
+      cursor: cursor.options.map(o => o.value),
+      codex: codex.options.map(o => o.value)
     };
 
     const currentProvider = context?.provider || 'claude';
@@ -396,7 +417,25 @@ Custom commands can be created in:
         message: `Rewinding conversation by ${steps} step${steps > 1 ? 's' : ''}...`
       }
     };
-  }
+  },
+
+  '/btw': async (args) => {
+    const question = args.join(' ').trim();
+    if (!question) {
+      return {
+        type: 'builtin',
+        action: 'btw',
+        data: {
+          error: 'Usage: /btw <your question>',
+        },
+      };
+    }
+    return {
+      type: 'builtin',
+      action: 'btw',
+      data: { question },
+    };
+  },
 };
 
 /**
@@ -455,7 +494,7 @@ router.post('/list', async (req, res) => {
  */
 router.post('/load', async (req, res) => {
   try {
-    const { commandPath } = req.body;
+    const { commandPath, projectPath } = req.body;
 
     if (!commandPath) {
       return res.status(400).json({
@@ -463,10 +502,20 @@ router.post('/load', async (req, res) => {
       });
     }
 
-    // Security: Prevent path traversal
+    // Security: validate commandPath is strictly within an allowed .claude/commands
+    // directory (user-level, or the supplied project). Using path.relative containment
+    // prevents traversal and the previous "anything under $HOME" / substring bypass that
+    // allowed reading arbitrary home files (e.g. ~/.ssh/id_rsa, ~/.claude/.credentials.json).
     const resolvedPath = path.resolve(commandPath);
-    if (!resolvedPath.startsWith(path.resolve(os.homedir())) &&
-        !resolvedPath.includes('.claude/commands')) {
+    const userBase = path.resolve(path.join(os.homedir(), '.claude', 'commands'));
+    const projectBase = projectPath
+      ? path.resolve(path.join(projectPath, '.claude', 'commands'))
+      : null;
+    const isUnder = (base) => {
+      const rel = path.relative(base, resolvedPath);
+      return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+    };
+    if (!(isUnder(userBase) || (projectBase && isUnder(projectBase)))) {
       return res.status(403).json({
         error: 'Access denied',
         message: 'Command must be in .claude/commands directory'

@@ -5,8 +5,32 @@ import path from 'path';
 import os from 'os';
 import TOML from '@iarna/toml';
 import { getCodexSessions, getCodexSessionMessages, deleteCodexSession } from '../projects.js';
+import { getBundledCodexCliInvocation } from '../utils/codexCli.js';
+
+import { codexConfigPath, updateMcpConfigFile } from '../utils/mcpConfigEdit.js';
 
 const router = express.Router();
+
+router.put('/mcp/config/server', async (req, res) => {
+  try {
+    await updateMcpConfigFile(codexConfigPath(), 'codex', req.body);
+    res.json({ success: true });
+  } catch (error) {
+    console.error('[ERROR] Updating codex MCP configuration:', error.message);
+    res.status(error.status || 500).json({ error: error.status ? error.message : 'Unable to save configuration. The original entry was not removed.' });
+  }
+});
+
+
+/**
+ * `codex mcp ...` edits ~/.codex/config.toml, which the CLI behind Dr. Claw's
+ * chat turns reads back. Run it on that same bundled CLI so the file is never
+ * written in a format a different codex version cannot parse.
+ */
+function spawnCodex(args) {
+  const cli = getBundledCodexCliInvocation(process.env);
+  return spawn(cli.command, [...cli.args, ...args], { stdio: ['pipe', 'pipe', 'pipe'], env: cli.env });
+}
 
 function createCliResponder(res) {
   let responded = false;
@@ -21,7 +45,7 @@ function createCliResponder(res) {
 
 router.get('/config', async (req, res) => {
   try {
-    const configPath = path.join(os.homedir(), '.codex', 'config.toml');
+    const configPath = codexConfigPath();
     const content = await fs.readFile(configPath, 'utf8');
     const config = TOML.parse(content);
 
@@ -100,7 +124,7 @@ router.delete('/sessions/:sessionId', async (req, res) => {
 router.get('/mcp/cli/list', async (req, res) => {
   try {
     const respond = createCliResponder(res);
-    const proc = spawn('codex', ['mcp', 'list'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const proc = spawnCodex(['mcp', 'list']);
 
     let stdout = '';
     let stderr = '';
@@ -151,7 +175,7 @@ router.post('/mcp/cli/add', async (req, res) => {
     }
 
     const respond = createCliResponder(res);
-    const proc = spawn('codex', cliArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const proc = spawnCodex(cliArgs);
 
     let stdout = '';
     let stderr = '';
@@ -185,7 +209,7 @@ router.delete('/mcp/cli/remove/:name', async (req, res) => {
     const { name } = req.params;
 
     const respond = createCliResponder(res);
-    const proc = spawn('codex', ['mcp', 'remove', name], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const proc = spawnCodex(['mcp', 'remove', name]);
 
     let stdout = '';
     let stderr = '';
@@ -219,7 +243,7 @@ router.get('/mcp/cli/get/:name', async (req, res) => {
     const { name } = req.params;
 
     const respond = createCliResponder(res);
-    const proc = spawn('codex', ['mcp', 'get', name], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const proc = spawnCodex(['mcp', 'get', name]);
 
     let stdout = '';
     let stderr = '';
@@ -250,7 +274,7 @@ router.get('/mcp/cli/get/:name', async (req, res) => {
 
 router.get('/mcp/config/read', async (req, res) => {
   try {
-    const configPath = path.join(os.homedir(), '.codex', 'config.toml');
+    const configPath = codexConfigPath();
 
     let configData = null;
 
@@ -258,7 +282,7 @@ router.get('/mcp/config/read', async (req, res) => {
       const fileContent = await fs.readFile(configPath, 'utf8');
       configData = TOML.parse(fileContent);
     } catch (error) {
-      // Config file doesn't exist
+      if (error.code !== 'ENOENT') throw error;
     }
 
     if (!configData) {
@@ -271,9 +295,10 @@ router.get('/mcp/config/read', async (req, res) => {
         servers.push({
           id: name,
           name: name,
-          type: 'stdio',
+          type: config.url ? 'http' : 'stdio',
           scope: 'user',
           config: {
+            url: config.url || '',
             command: config.command || '',
             args: config.args || [],
             env: config.env || {}

@@ -1,19 +1,66 @@
-import { Settings, ArrowUpCircle, LogOut } from 'lucide-react';
+import { useId, useState } from 'react';
+import type { ComponentType } from 'react';
+import {
+  ArrowUpCircle,
+  Blocks,
+  ChevronDown,
+  ChevronUp,
+  FlaskConical,
+  LogOut,
+  Monitor,
+  Newspaper,
+  Settings,
+  SlidersHorizontal,
+  Trash2,
+} from 'lucide-react';
 import type { TFunction } from 'i18next';
+import type { AppTab } from '../../../../types/app';
 import type { ReleaseInfo } from '../../../../types/sharedTypes';
+import { cn } from '../../../../lib/utils';
+
+const EXPANDED_KEY = 'dr-claw.sidebarFooter.expanded';
+
+const readExpanded = () => {
+  try {
+    return localStorage.getItem(EXPANDED_KEY) === '1';
+  } catch {
+    return false;
+  }
+};
 
 type SidebarFooterProps = {
+  activeTab: AppTab;
+  onOpenNews: () => void;
+  onOpenSkills: () => void;
+  onOpenAutoResearch: () => void;
+  onOpenCompute: () => void;
+  onOpenTrash: () => void;
   currentVersion: string;
   updateAvailable: boolean;
   releaseInfo: ReleaseInfo | null;
   latestVersion: string | null;
   onShowVersionModal: () => void;
   onShowSettings: () => void;
-  onLogout: () => void;
+  onLogout?: () => void;
   t: TFunction;
 };
 
+type FooterLink = { id: string; label: string; Icon: ComponentType<{ className?: string }>; action: () => void };
+
+const rowClass = 'flex min-h-9 w-full items-center gap-2 rounded-md px-2 text-left text-sm hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+
+/**
+ * Tools, trash, settings and sign-out are used less often than projects, so
+ * they fold behind one "Tools & settings" row. An available update stays
+ * visible either way.
+ */
 export default function SidebarFooter({
+  activeTab,
+  onOpenNews,
+  onOpenSkills,
+  onOpenAutoResearch,
+  onOpenCompute,
+  onOpenTrash,
   currentVersion,
   updateAvailable,
   releaseInfo,
@@ -23,109 +70,82 @@ export default function SidebarFooter({
   onLogout,
   t,
 }: SidebarFooterProps) {
-  return (
-    <div className="flex-shrink-0" style={{ paddingBottom: 'env(safe-area-inset-bottom, 0)' }}>
-      {/* Update banner */}
-      {updateAvailable && (
-        <>
-          <div className="nav-divider" />
-          {/* Desktop update */}
-          <div className="hidden md:block px-2 py-1.5">
-            <button
-              className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left hover:bg-blue-50/80 dark:hover:bg-blue-900/15 transition-colors group"
-              onClick={onShowVersionModal}
-            >
-              <div className="relative flex-shrink-0">
-                <ArrowUpCircle className="w-4 h-4 text-blue-500 dark:text-blue-400" />
-                <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 bg-blue-500 rounded-full animate-pulse" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <span className="text-xs font-medium text-blue-600 dark:text-blue-300 truncate block">
-                  {releaseInfo?.title || `v${latestVersion}`}
-                </span>
-                <span className="text-[10px] text-blue-500/70 dark:text-blue-400/60">
-                  {t('version.updateAvailable')}
-                </span>
-              </div>
-            </button>
-          </div>
+  const [expanded, setExpanded] = useState(readExpanded);
+  const panelId = useId();
 
-          {/* Mobile update */}
-          <div className="md:hidden px-3 py-2">
-            <button
-              className="w-full h-11 bg-blue-50/80 dark:bg-blue-900/15 border border-blue-200/60 dark:border-blue-700/40 rounded-xl flex items-center gap-3 px-3.5 active:scale-[0.98] transition-all"
-              onClick={onShowVersionModal}
-            >
-              <div className="relative flex-shrink-0">
-                <ArrowUpCircle className="w-4.5 h-4.5 text-blue-500 dark:text-blue-400" />
-                <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 bg-blue-500 rounded-full animate-pulse" />
-              </div>
-              <div className="min-w-0 flex-1 text-left">
-                <span className="text-sm font-medium text-blue-600 dark:text-blue-300 truncate block">
-                  {releaseInfo?.title || `v${latestVersion}`}
-                </span>
-                <span className="text-xs text-blue-500/70 dark:text-blue-400/60">
-                  {t('version.updateAvailable')}
-                </span>
-              </div>
-            </button>
-          </div>
-        </>
+  const toggle = () => {
+    setExpanded((previous) => {
+      const next = !previous;
+      try {
+        localStorage.setItem(EXPANDED_KEY, next ? '1' : '0');
+      } catch {
+        // Still toggles for this session.
+      }
+      return next;
+    });
+  };
+
+  const tools: FooterLink[] = [
+    { id: 'news', label: t('common:tabs.news'), Icon: Newspaper, action: onOpenNews },
+    { id: 'skills', label: t('common:tabs.skills'), Icon: Blocks, action: onOpenSkills },
+    { id: 'autoresearch', label: t('common:tabs.autoResearch'), Icon: FlaskConical, action: onOpenAutoResearch },
+    { id: 'compute', label: t('common:tabs.compute'), Icon: Monitor, action: onOpenCompute },
+    { id: 'trash', label: t('common:tabs.trash'), Icon: Trash2, action: onOpenTrash },
+  ];
+  // Mark the folded row while one of its pages is open, so the current
+  // location is still visible.
+  const hasActivePage = tools.some((tool) => tool.id === activeTab);
+
+  return (
+    <footer className="shrink-0 border-t border-border px-3 py-2" style={{ paddingBottom: 'max(8px, env(safe-area-inset-bottom))' }}>
+      {updateAvailable && (
+        <button className={rowClass} onClick={onShowVersionModal}>
+          <ArrowUpCircle className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+          <span className="truncate">{releaseInfo?.title || `v${latestVersion}`} · {t('version.updateAvailable')}</span>
+        </button>
       )}
 
-      {/* Settings */}
-      <div className="px-2 pb-1.5">
-        <div className="hidden md:flex items-center justify-between px-2.5 py-2 rounded-lg bg-muted/35 text-xs">
-          <span className="text-muted-foreground">{t('common:common.version')}</span>
-          <span className="font-mono font-medium text-foreground">v{currentVersion}</span>
+      {expanded && (
+        <div id={panelId} className="pb-1">
+          <nav aria-label={t('common:workbench.tools')}>
+            {tools.map(({ id, label, Icon, action }) => (
+              <button
+                key={id}
+                onClick={action}
+                aria-current={activeTab === id ? 'page' : undefined}
+                className={cn(rowClass, activeTab === id ? 'bg-muted text-foreground' : 'text-muted-foreground')}
+              >
+                <Icon className="h-4 w-4" />
+                {label}
+              </button>
+            ))}
+          </nav>
+          <button className={cn(rowClass, 'text-muted-foreground')} onClick={onShowSettings}>
+            <Settings className="h-4 w-4" />
+            <span>{t('actions.settings')}</span>
+          </button>
+          {onLogout && (
+            <button className={cn(rowClass, 'text-muted-foreground')} onClick={onLogout}>
+              <LogOut className="h-4 w-4" />
+              {t('actions.logout')}
+            </button>
+          )}
         </div>
-        <div className="md:hidden px-3.5 py-2 rounded-xl bg-muted/35 flex items-center justify-between">
-          <span className="text-sm text-muted-foreground">{t('common:common.version')}</span>
-          <span className="text-sm font-mono font-medium text-foreground">v{currentVersion}</span>
-        </div>
-      </div>
+      )}
 
-      <div className="nav-divider" />
-
-      {/* Desktop settings */}
-      <div className="hidden md:block px-2 py-1.5 space-y-1.5">
-        <button
-          className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent/60 transition-colors"
-          onClick={onShowSettings}
-        >
-          <Settings className="w-4 h-4" />
-          <span className="text-[14px] font-medium">{t('actions.settings')}</span>
-        </button>
-        <button
-          className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent/60 transition-colors"
-          onClick={onLogout}
-        >
-          <LogOut className="w-4 h-4" />
-          <span className="text-[14px] font-medium">{t('actions.logout')}</span>
-        </button>
-      </div>
-
-      {/* Mobile settings */}
-      <div className="md:hidden p-3 pb-20 space-y-2">
-        <button
-          className="w-full h-12 bg-muted/40 hover:bg-muted/60 rounded-xl flex items-center gap-3.5 px-4 active:scale-[0.98] transition-all"
-          onClick={onShowSettings}
-        >
-          <div className="w-8 h-8 rounded-xl bg-background/80 flex items-center justify-center">
-            <Settings className="w-4.5 h-4.5 text-muted-foreground" />
-          </div>
-          <span className="text-base font-medium text-foreground">{t('actions.settings')}</span>
-        </button>
-        <button
-          className="w-full h-12 bg-muted/40 hover:bg-muted/60 rounded-xl flex items-center gap-3.5 px-4 active:scale-[0.98] transition-all"
-          onClick={onLogout}
-        >
-          <div className="w-8 h-8 rounded-xl bg-background/80 flex items-center justify-center">
-            <LogOut className="w-4.5 h-4.5 text-muted-foreground" />
-          </div>
-          <span className="text-base font-medium text-foreground">{t('actions.logout')}</span>
-        </button>
-      </div>
-    </div>
+      <button
+        className={cn(rowClass, 'text-muted-foreground', !expanded && hasActivePage && 'bg-muted text-foreground')}
+        onClick={toggle}
+        aria-expanded={expanded}
+        aria-controls={expanded ? panelId : undefined}
+      >
+        <SlidersHorizontal className="h-4 w-4" />
+        <span className="truncate">{t('common:workbench.sidebar.toolsAndSettings')}</span>
+        <span className="ml-auto flex shrink-0 items-center gap-1.5 text-xs tabular-nums">
+          v{currentVersion}
+          {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronUp className="h-3.5 w-3.5" />}
+        </span>
+      </button>
+    </footer>
   );
 }

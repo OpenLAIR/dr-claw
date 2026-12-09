@@ -1,5 +1,7 @@
 # Dependencies
 node_modules/
+# also match a node_modules symlink (the trailing-slash form only matches directories)
+node_modules
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
@@ -122,6 +124,9 @@ temp/
 *.sqlite
 *.sqlite3
 
+# Auto-generated JWT signing secret (lives next to the database)
+jwt-secret
+
 logs
 dev-debug.log
 # Editor directories and files
@@ -160,3 +165,6 @@ __pycache__/
 
 .pytest_cache
 *.egg-info/
+
+# UI audit screenshots written by test/workbench.spec.ts
+.taste-skill/

@@ -23,29 +23,12 @@ export const readProjectSortOrder = (): ProjectSortOrder => {
   }
 };
 
-export const loadStarredProjects = (): Set<string> => {
-  try {
-    const saved = localStorage.getItem('starredProjects');
-    return saved ? new Set<string>(JSON.parse(saved)) : new Set<string>();
-  } catch {
-    return new Set<string>();
-  }
-};
-
-export const persistStarredProjects = (starredProjects: Set<string>) => {
-  try {
-    localStorage.setItem('starredProjects', JSON.stringify([...starredProjects]));
-  } catch {
-    // Keep UI responsive even if storage fails.
-  }
-};
-
 export const getSessionDate = (session: SessionWithProvider): Date => {
   if (session.__provider === 'cursor') {
     return new Date(session.createdAt || 0);
   }
 
-  if (session.__provider === 'codex' || session.__provider === 'gemini') {
+  if (session.__provider === 'codex' || session.__provider === 'gemini' || session.__provider === 'openrouter' || session.__provider === 'nano') {
     return new Date(session.lastActivity || session.createdAt || 0);
   }
 
@@ -60,6 +43,8 @@ export const getSessionName = (session: SessionWithProvider, t: TFunction): stri
     name = session.summary || session.name || t('projects.codexSession');
   } else if (session.__provider === 'gemini') {
     name = session.summary || session.name || 'Gemini Session';
+  } else if (session.__provider === 'nano') {
+    name = session.summary || session.name || 'Nano Claude Code Session';
   } else {
     name = session.summary || t('projects.newSession');
   }
@@ -87,7 +72,7 @@ export const getSessionTime = (session: SessionWithProvider): string => {
     return String(session.createdAt || '');
   }
 
-  if (session.__provider === 'codex' || session.__provider === 'gemini') {
+  if (session.__provider === 'codex' || session.__provider === 'gemini' || session.__provider === 'openrouter' || session.__provider === 'nano') {
     return String(session.lastActivity || session.createdAt || '');
   }
 
@@ -153,7 +138,13 @@ export const getAllSessions = (
     __projectName: project.name,
   }));
 
-  return [...claudeSessions, ...cursorSessions, ...codexSessions, ...geminiSessions, ...openrouterSessions, ...localSessions].sort(
+  const nanoSessions = (project.nanoSessions || []).map((session) => ({
+    ...session,
+    __provider: 'nano' as const,
+    __projectName: project.name,
+  }));
+
+  return [...claudeSessions, ...cursorSessions, ...codexSessions, ...geminiSessions, ...openrouterSessions, ...localSessions, ...nanoSessions].sort(
     (a, b) => getSessionDate(b).getTime() - getSessionDate(a).getTime(),
   );
 };
@@ -189,23 +180,11 @@ export const getProjectLastActivity = (
 export const sortProjects = (
   projects: Project[],
   projectSortOrder: ProjectSortOrder,
-  starredProjects: Set<string>,
   additionalSessions: AdditionalSessionsByProject,
 ): Project[] => {
   const byName = [...projects];
 
   byName.sort((projectA, projectB) => {
-    const aStarred = starredProjects.has(projectA.name);
-    const bStarred = starredProjects.has(projectB.name);
-
-    if (aStarred && !bStarred) {
-      return -1;
-    }
-
-    if (!aStarred && bStarred) {
-      return 1;
-    }
-
     if (projectSortOrder === 'date') {
       return (
         getProjectLastActivity(projectB, additionalSessions).getTime() -
@@ -217,19 +196,6 @@ export const sortProjects = (
   });
 
   return byName;
-};
-
-export const filterProjects = (projects: Project[], searchFilter: string): Project[] => {
-  const normalizedSearch = searchFilter.trim().toLowerCase();
-  if (!normalizedSearch) {
-    return projects;
-  }
-
-  return projects.filter((project) => {
-    const displayName = (project.displayName || project.name).toLowerCase();
-    const projectName = project.name.toLowerCase();
-    return displayName.includes(normalizedSearch) || projectName.includes(normalizedSearch);
-  });
 };
 
 export const getTaskIndicatorStatus = (

@@ -5,6 +5,15 @@ export type ProjectSortOrder = 'name' | 'date';
 
 export type SessionWithProvider = ProjectSession & {
   __provider: SessionProvider;
+  /** Set on rows found by searching message text. */
+  __searchMatch?: SessionSearchMatch;
+};
+
+export type SessionSearchMatch = {
+  /** Excerpt of the matching message. */
+  snippet: string;
+  /** Lower-cased query words, to highlight in the snippet. */
+  terms: string[];
 };
 
 export type AdditionalSessionsByProject = Record<string, ProjectSession[]>;
@@ -32,7 +41,7 @@ export type SidebarProps = {
   selectedSession: ProjectSession | null;
   onProjectSelect: (project: Project) => void;
   onSessionSelect: (session: ProjectSession) => void;
-  onNewSession: (project: Project, mode?: SessionMode) => void;
+  onNewSession: (project: Project) => void;
   onSessionDelete?: (sessionId: string) => void;
   onProjectDelete?: (projectName: string) => void;
   isLoading: boolean;
@@ -43,6 +52,7 @@ export type SidebarProps = {
   settingsInitialTab: string;
   onCloseSettings: () => void;
   isMobile: boolean;
+  onCloseMobile?: () => void;
   activeTab: AppTab;
   onOpenDashboard: () => void;
   onOpenTrash: () => void;
@@ -51,7 +61,8 @@ export type SidebarProps = {
   onOpenNews: () => void;
   onOpenCompute: () => void;
   onImportedProjectCreated?: (project: Project, options?: ProjectCreationOptions) => void;
-  newSessionMode?: SessionMode;
+  /** Sessions with a request in flight; shown as running in the list. */
+  processingSessions?: ReadonlySet<string>;
 };
 
 export type SessionViewModel = {

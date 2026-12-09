@@ -1,11 +1,33 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { authenticatedFetch } from '../../../utils/api';
-import { CLAUDE_MODELS, CODEX_MODELS, CURSOR_MODELS, GEMINI_MODELS, LOCAL_MODELS, OPENROUTER_MODELS } from '../../../../shared/modelConstants';
+import { CLAUDE_MODELS, CODEX_MODELS, CURSOR_MODELS, GEMINI_MODELS, LOCAL_MODELS, NANO_CLAUDE_CODE_MODELS, OPENROUTER_MODELS } from '../../../../shared/modelConstants';
 import type { PendingPermissionRequest, PermissionMode, Provider } from '../types/types';
 import type { ProjectSession, SessionProvider } from '../../../types/app';
 
 interface UseChatProviderStateArgs {
   selectedSession: ProjectSession | null;
+}
+
+/**
+ * A model id that can never belong to the slot it was saved in. A picker race
+ * (since fixed in useHarnessModels) briefly let one provider's model be written
+ * into another provider's storage key, e.g. `claude-model` = `gpt-5.6-sol`.
+ * Such a value would send every new session straight into an error, so drop
+ * it and fall back to the provider default instead of trusting storage.
+ */
+const FOREIGN_MODEL_PATTERNS: Partial<Record<string, RegExp>> = {
+  claude: /^(gpt-|o\d)/i,
+  codex: /^(claude-|sonnet|opus|haiku|default$)/i,
+};
+
+function readStoredModel(key: string, providerSlot: string, fallback: string): string {
+  const stored = localStorage.getItem(key);
+  if (!stored) return fallback;
+  if (FOREIGN_MODEL_PATTERNS[providerSlot]?.test(stored)) {
+    localStorage.removeItem(key);
+    return fallback;
+  }
+  return stored;
 }
 
 export function useChatProviderState({ selectedSession }: UseChatProviderStateArgs) {
@@ -18,10 +40,10 @@ export function useChatProviderState({ selectedSession }: UseChatProviderStateAr
     return localStorage.getItem('cursor-model') || CURSOR_MODELS.DEFAULT;
   });
   const [claudeModel, setClaudeModel] = useState<string>(() => {
-    return localStorage.getItem('claude-model') || CLAUDE_MODELS.DEFAULT;
+    return readStoredModel('claude-model', 'claude', CLAUDE_MODELS.DEFAULT);
   });
   const [codexModel, setCodexModel] = useState<string>(() => {
-    return localStorage.getItem('codex-model') || CODEX_MODELS.DEFAULT;
+    return readStoredModel('codex-model', 'codex', CODEX_MODELS.DEFAULT);
   });
   const [geminiModel, setGeminiModel] = useState<string>(() => {
     return localStorage.getItem('gemini-model') || GEMINI_MODELS.DEFAULT;
@@ -32,6 +54,18 @@ export function useChatProviderState({ selectedSession }: UseChatProviderStateAr
   const [localModel, setLocalModel] = useState<string>(() => {
     return localStorage.getItem('local-model') || LOCAL_MODELS.DEFAULT;
   });
+  const [nanoModel, setNanoModel] = useState<string>(() => {
+    return (
+      localStorage.getItem('nano-claude-code-model') ||
+      NANO_CLAUDE_CODE_MODELS.DEFAULT
+    );
+  });
+
+  useEffect(() => {
+    const syncLocalModel = () => setLocalModel(localStorage.getItem('local-model') || LOCAL_MODELS.DEFAULT);
+    window.addEventListener('local-model-config-changed', syncLocalModel);
+    return () => window.removeEventListener('local-model-config-changed', syncLocalModel);
+  }, []);
 
   const lastProviderRef = useRef(provider);
 
@@ -137,6 +171,8 @@ export function useChatProviderState({ selectedSession }: UseChatProviderStateAr
     setOpenrouterModel,
     localModel,
     setLocalModel,
+    nanoModel,
+    setNanoModel,
     permissionMode,
     setPermissionMode,
     pendingPermissionRequests,

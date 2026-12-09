@@ -1,6 +1,8 @@
-export type SessionProvider = 'claude' | 'cursor' | 'codex' | 'gemini' | 'openrouter' | 'local';
+export type SessionProvider = 'claude' | 'cursor' | 'codex' | 'gemini' | 'openrouter' | 'local' | 'nano';
 
 export type SessionMode = 'research' | 'workspace_qa';
+
+export type SessionNavigationSource = 'user' | 'system';
 
 export interface SessionTag {
   id: number;
@@ -33,7 +35,7 @@ export interface ProjectCreationOptions {
   importedProjectAnalysisPrompt?: ImportedProjectAnalysisPrompt | null;
 }
 
-export type AppTab = 'dashboard' | 'trash' | 'chat' | 'survey' | 'files' | 'shell' | 'git' | 'researchlab' | 'skills' | 'tasks' | 'preview' | 'compute' | 'news' | 'autoresearch';
+export type AppTab = 'overview' | 'dashboard' | 'trash' | 'chat' | 'survey' | 'files' | 'shell' | 'git' | 'researchlab' | 'skills' | 'tasks' | 'preview' | 'compute' | 'news' | 'autoresearch';
 
 export interface ProjectSession {
   id: string;
@@ -77,6 +79,7 @@ export interface Project {
   geminiSessions?: ProjectSession[];
   openrouterSessions?: ProjectSession[];
   localSessions?: ProjectSession[];
+  nanoSessions?: ProjectSession[];
   sessionMeta?: ProjectSessionMeta;
   taskmaster?: ProjectTaskmasterInfo;
   [key: string]: unknown;

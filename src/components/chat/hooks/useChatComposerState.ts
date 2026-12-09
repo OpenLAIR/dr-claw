@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type {
   ChangeEvent,
   ClipboardEvent,
@@ -14,15 +14,19 @@ import type { FileRejection } from 'react-dropzone';
 import { useTranslation } from 'react-i18next';
 import { authenticatedFetch } from '../../../utils/api';
 import { isTelemetryEnabled } from '../../../utils/telemetry';
+import { TEMP_SESSION_PREFIX, isTemporarySessionId } from '../../../constants/session';
 
 import { thinkingModes } from '../constants/thinkingModes';
 import type { CodexReasoningEffortId } from '../constants/codexReasoningEfforts';
-import { getSupportedCodexReasoningEfforts } from '../constants/codexReasoningSupport';
+import { normalizeCodexReasoningEffort } from '../constants/codexReasoningSupport';
 import type { GeminiThinkingModeId } from '../../../../shared/geminiThinkingSupport';
 import { getSupportedGeminiThinkingModes } from '../../../../shared/geminiThinkingSupport';
 
 import { grantToolPermission } from '../utils/chatPermissions';
+import { isSideQuestionCommand } from '../utils/composerSubmit';
+import { applyEditedMessageToHistory, createChatMessageId } from '../utils/chatMessages';
 import { clearSessionTimerStart, getProviderSettingsKey, persistSessionTimerStart, safeLocalStorage } from '../utils/chatStorage';
+import { hasUnsavedComposerDraft, normalizeProgrammaticDraft, resolveLineHeightPx } from '../utils/composerUtils';
 import { consumeWorkspaceQaDraft, WORKSPACE_QA_DRAFT_EVENT } from '../../../utils/workspaceQa';
 import { consumeReferenceChatDraft, REFERENCE_CHAT_DRAFT_EVENT } from '../../../utils/referenceChatDraft';
 import { consumeSkillCommandDraft, SKILL_COMMAND_DRAFT_EVENT } from '../../../utils/skillCommandDraft';
@@ -35,12 +39,25 @@ import type {
   PermissionMode,
   TokenBudget,
 } from '../types/types';
+import { useWebSocket } from '../../../contexts/WebSocketContext';
+import { useMessageQueue } from './useMessageQueue';
+import { useAuth } from '../../../contexts/AuthContext';
+import type { QueueDraft, SavedQueueItem } from '../utils/messageQueueStorage';
 import { useFileMentions } from './useFileMentions';
 import { type SlashCommand, useSlashCommands } from './useSlashCommands';
 import type { Project, ProjectSession, SessionProvider } from '../../../types/app';
 import { escapeRegExp } from '../utils/chatFormatting';
 import { isAutoResearchScenario } from '../utils/autoResearch';
 import type { SessionMode } from '../../../types/app';
+import type { BtwOverlayState } from '../view/subcomponents/BtwOverlay';
+
+const CLOSED_BTW_OVERLAY: BtwOverlayState = {
+  open: false,
+  question: '',
+  answer: '',
+  loading: false,
+  error: null,
+};
 
 type PendingViewSession = {
   sessionId: string | null;
@@ -57,9 +74,12 @@ interface UseChatComposerStateArgs {
   cursorModel: string;
   claudeModel: string;
   codexModel: string;
+  /** Efforts the Codex CLI reported for `codexModel`; null when discovery is unavailable. */
+  codexReasoningEfforts?: readonly string[] | null;
   geminiModel: string;
   openrouterModel: string;
   localModel: string;
+  nanoModel: string;
   isLoading: boolean;
   canAbortSession: boolean;
   tokenBudget: TokenBudget | null;
@@ -79,6 +99,8 @@ interface UseChatComposerStateArgs {
   setIsUserScrolledUp: (isScrolledUp: boolean) => void;
   setPendingPermissionRequests: Dispatch<SetStateAction<PendingPermissionRequest[]>>;
   newSessionMode?: SessionMode;
+  /** Current chat messages for /btw context. */
+  getChatMessagesForBtw?: () => ChatMessage[];
 }
 
 interface MentionableFile {
@@ -101,11 +123,21 @@ interface UploadedProjectFile {
   size?: number;
 }
 
+type SubmissionDraft = QueueDraft;
+
+interface ProgrammaticMessageDraft {
+  content?: string;
+  attachedPrompt?: AttachedPrompt | null;
+  editingMessageId?: string | null;
+}
+
 const createFakeSubmitEvent = () => {
   return { preventDefault: () => undefined } as unknown as FormEvent<HTMLFormElement>;
 };
 
-const PROGRAMMATIC_SUBMIT_MAX_RETRIES = 12;
+// Programmatic sends wait for the composer and for the message queue to finish
+// restoring from IndexedDB; a submit during restore would be dropped. ~5s total.
+const PROGRAMMATIC_SUBMIT_MAX_RETRIES = 100;
 const PROGRAMMATIC_SUBMIT_RETRY_DELAY_MS = 50;
 const MAX_ATTACHMENTS = 5;
 const MAX_ATTACHMENT_SIZE_BYTES = 50 * 1024 * 1024;
@@ -172,8 +204,33 @@ function formatRejectedFileMessage(rejection: FileRejection) {
   };
 }
 
-const isTemporarySessionId = (sessionId: string | null | undefined) =>
-  Boolean(sessionId && sessionId.startsWith('new-session-'));
+const BTW_TRANSCRIPT_MAX_CHARS = 120_000;
+
+function buildBtwTranscript(messages: ChatMessage[]): string {
+  const lines: string[] = [];
+  for (const m of messages) {
+    if (m.type !== 'user' && m.type !== 'assistant') {
+      continue;
+    }
+    const raw = typeof m.content === 'string' ? m.content : '';
+    const text = raw.trim();
+    if (!text) {
+      continue;
+    }
+    const label = m.type === 'user' ? 'User' : 'Assistant';
+    lines.push(`${label}: ${text}`);
+  }
+  let out = lines.join('\n\n');
+  if (out.length > BTW_TRANSCRIPT_MAX_CHARS) {
+    let cutPos = out.length - BTW_TRANSCRIPT_MAX_CHARS;
+    const nextBoundary = out.indexOf('\n\n', cutPos);
+    if (nextBoundary !== -1 && nextBoundary < cutPos + 2000) {
+      cutPos = nextBoundary + 2;
+    }
+    out = '…(earlier messages omitted)\n\n' + out.slice(cutPos);
+  }
+  return out;
+}
 
 const getRouteSessionId = () => {
   if (typeof window === 'undefined') {
@@ -202,9 +259,11 @@ export function useChatComposerState({
   cursorModel,
   claudeModel,
   codexModel,
+  codexReasoningEfforts = null,
   geminiModel,
   openrouterModel,
   localModel,
+  nanoModel,
   isLoading,
   canAbortSession,
   tokenBudget,
@@ -224,6 +283,7 @@ export function useChatComposerState({
   setIsUserScrolledUp,
   setPendingPermissionRequests,
   newSessionMode = 'research',
+  getChatMessagesForBtw,
 }: UseChatComposerStateArgs) {
   const { t } = useTranslation('chat');
   const [input, setInput] = useState(() => {
@@ -241,10 +301,13 @@ export function useChatComposerState({
     const savedValue = safeLocalStorage.getItem('codex-reasoning-effort');
     switch (savedValue) {
       case 'minimal':
+      case 'none':
       case 'low':
       case 'medium':
       case 'high':
       case 'xhigh':
+      case 'max':
+      case 'ultra':
       case 'default':
         return savedValue;
       default:
@@ -271,16 +334,45 @@ export function useChatComposerState({
     }
   });
   const [intakeGreeting, setIntakeGreeting] = useState<string | null>(null);
+  const [btwOverlay, setBtwOverlay] = useState<BtwOverlayState>(CLOSED_BTW_OVERLAY);
+  const btwAbortRef = useRef<AbortController | null>(null);
+  const closeBtwOverlay = useCallback(() => {
+    btwAbortRef.current?.abort();
+    btwAbortRef.current = null;
+    setBtwOverlay(CLOSED_BTW_OVERLAY);
+  }, []);
   const [pendingStageTagKeys, setPendingStageTagKeys] = useState<string[]>([]);
   const [attachedPrompt, setAttachedPrompt] = useState<AttachedPrompt | null>(null);
+
+  const { isConnected } = useWebSocket();
+  const connectionRef = useRef(isConnected);
+  connectionRef.current = isConnected;
+  const [isPreparing, setIsPreparing] = useState(false);
+  const submissionLock = useRef(false);
+  const queueSessionId = selectedSession?.id || currentSessionId || null;
+  const { user } = useAuth() as { user: { id: number | string } | null };
+  const queueScope = `${user?.id ?? 'local'}:${selectedProject?.fullPath || selectedProject?.path || selectedProject?.name || ''}:${provider}:${queueSessionId || 'new'}`;
+  const restoredQueueRunner = useRef<(item: SavedQueueItem, id: string | null, isCurrent: () => boolean) => Promise<boolean>>(async () => { throw new Error('Composer not ready'); });
+  const currentScopeRef = useRef(queueScope);
+  currentScopeRef.current = queueScope;
+  const messageQueue = useMessageQueue(queueScope, queueSessionId, isLoading, isConnected, (item, id, isCurrent) => restoredQueueRunner.current(item, id, isCurrent));
+  const queueRestoringRef = useRef(messageQueue.restoring);
+  queueRestoringRef.current = messageQueue.restoring;
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const inputHighlightRef = useRef<HTMLDivElement>(null);
   const handleSubmitRef = useRef<
     ((event: FormEvent<HTMLFormElement> | MouseEvent | TouchEvent | KeyboardEvent<HTMLTextAreaElement>) => Promise<void>) | null
   >(null);
+  // Programmatic draft loads and async submit callbacks must read the latest composer state
+  // without waiting for a rerender, so the mutable refs intentionally mirror state here.
   const inputValueRef = useRef(input);
+  const attachedFilesRef = useRef<File[]>([]);
+  const attachedPromptRef = useRef<AttachedPrompt | null>(null);
+  const pendingStageTagKeysRef = useRef<string[]>([]);
   const abortTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const textareaLayoutTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingEditedMessageIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     return () => {
@@ -288,12 +380,29 @@ export function useChatComposerState({
         clearTimeout(abortTimeoutRef.current);
         abortTimeoutRef.current = null;
       }
+      if (textareaLayoutTimeoutRef.current) {
+        clearTimeout(textareaLayoutTimeoutRef.current);
+        textareaLayoutTimeoutRef.current = null;
+      }
     };
   }, []);
 
   useEffect(() => {
     setPendingStageTagKeys([]);
+    pendingEditedMessageIdRef.current = null;
   }, [selectedProject?.name, selectedSession?.id]);
+
+  useLayoutEffect(() => {
+    attachedFilesRef.current = attachedFiles;
+  }, [attachedFiles]);
+
+  useEffect(() => {
+    attachedPromptRef.current = attachedPrompt;
+  }, [attachedPrompt]);
+
+  useEffect(() => {
+    pendingStageTagKeysRef.current = pendingStageTagKeys;
+  }, [pendingStageTagKeys]);
 
   useEffect(() => {
     safeLocalStorage.setItem('codex-reasoning-effort', codexReasoningEffort);
@@ -304,11 +413,11 @@ export function useChatComposerState({
   }, [geminiThinkingMode]);
 
   useEffect(() => {
-    const supportedEfforts = getSupportedCodexReasoningEfforts(codexModel);
-    if (!supportedEfforts.includes(codexReasoningEffort)) {
-      setCodexReasoningEffort('default');
+    const normalizedEffort = normalizeCodexReasoningEffort(codexModel, codexReasoningEffort, codexReasoningEfforts);
+    if (normalizedEffort !== codexReasoningEffort) {
+      setCodexReasoningEffort(normalizedEffort);
     }
-  }, [codexModel, codexReasoningEffort]);
+  }, [codexModel, codexReasoningEffort, codexReasoningEfforts]);
 
   useEffect(() => {
     const supportedModes = getSupportedGeminiThinkingModes(geminiModel);
@@ -457,34 +566,8 @@ export function useChatComposerState({
     }, 0);
   }, [setChatMessages]);
 
-  const submitProgrammaticInput = useCallback((content: string) => {
-    const nextContent = content || '';
-    setInput(nextContent);
-    inputValueRef.current = nextContent;
-
-    const attemptSubmit = (attempt = 0) => {
-      if (handleSubmitRef.current) {
-        handleSubmitRef.current(createFakeSubmitEvent());
-        return;
-      }
-
-      if (attempt >= PROGRAMMATIC_SUBMIT_MAX_RETRIES) {
-        console.warn('[Chat] Programmatic submit skipped because handleSubmit was not ready');
-        return;
-      }
-
-      setTimeout(() => {
-        attemptSubmit(attempt + 1);
-      }, PROGRAMMATIC_SUBMIT_RETRY_DELAY_MS);
-    };
-
-    setTimeout(() => {
-      attemptSubmit();
-    }, 0);
-  }, []);
-
   const executeCommand = useCallback(
-    async (command: SlashCommand, rawInput?: string) => {
+    async (command: SlashCommand, rawInput?: string, queued = false) => {
       if (!command || !selectedProject) {
         return;
       }
@@ -500,7 +583,20 @@ export function useChatComposerState({
           projectName: selectedProject.name,
           sessionId: currentSessionId,
           provider,
-          model: provider === 'cursor' ? cursorModel : provider === 'codex' ? codexModel : claudeModel,
+          model:
+            provider === 'cursor'
+              ? cursorModel
+              : provider === 'codex'
+                ? codexModel
+                : provider === 'gemini'
+                  ? geminiModel
+                  : provider === 'openrouter'
+                    ? openrouterModel
+                    : provider === 'local'
+                      ? localModel
+                        : provider === 'nano'
+                          ? nanoModel
+                          : claudeModel,
           tokenUsage: tokenBudget,
         };
 
@@ -529,15 +625,107 @@ export function useChatComposerState({
         }
 
         const result = (await response.json()) as CommandExecutionResult;
+        if (result.type === 'builtin' && result.action === 'btw') {
+          const { data } = result;
+          if (!queued) { setInput(''); inputValueRef.current = ''; }
+          if (data?.error) {
+            setChatMessages((previous) => [
+              ...previous,
+              {
+                type: 'assistant',
+                content: `⚠️ ${data.error}`,
+                timestamp: Date.now(),
+              },
+            ]);
+            return;
+          }
+          const btwSupportedProviders = new Set(['claude', 'gemini', 'codex']);
+          if (!btwSupportedProviders.has(provider)) {
+            setChatMessages((previous) => [
+              ...previous,
+              {
+                type: 'assistant',
+                content:
+                  '`/btw` is available with Claude, Gemini, and Codex providers. Switch to one of them in the chat controls, then try again.',
+                timestamp: Date.now(),
+              },
+            ]);
+            return;
+          }
+          const question = typeof data?.question === 'string' ? data.question.trim() : '';
+          if (!question) {
+            return;
+          }
+          btwAbortRef.current?.abort();
+          const abortController = new AbortController();
+          btwAbortRef.current = abortController;
+          setBtwOverlay({
+            open: true,
+            question,
+            answer: '',
+            loading: true,
+            error: null,
+          });
+          try {
+            const transcript = buildBtwTranscript(getChatMessagesForBtw?.() ?? []);
+            const btwModel =
+              provider === 'gemini'
+                ? geminiModel
+                : provider === 'codex'
+                  ? codexModel
+                  : claudeModel;
+            const btwResponse = await authenticatedFetch('/api/btw', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                question,
+                transcript,
+                projectPath: selectedProject.fullPath || selectedProject.path,
+                model: btwModel,
+                provider,
+              }),
+              signal: abortController.signal,
+            });
+            const payload = (await btwResponse.json().catch(() => ({}))) as {
+              answer?: string;
+              error?: string;
+              message?: string;
+            };
+            if (!btwResponse.ok) {
+              throw new Error(payload?.error || payload?.message || `Request failed (${btwResponse.status})`);
+            }
+            setBtwOverlay((previous) => ({
+              ...previous,
+              loading: false,
+              answer: typeof payload.answer === 'string' ? payload.answer : '',
+              error: null,
+            }));
+          } catch (btwErr) {
+            if (abortController.signal.aborted) {
+              return;
+            }
+            const msg = btwErr instanceof Error ? btwErr.message : 'Unknown error';
+            setBtwOverlay((previous) => ({
+              ...previous,
+              loading: false,
+              error: msg,
+              answer: '',
+            }));
+          }
+          return;
+        }
         if (result.type === 'builtin') {
           handleBuiltInCommand(result);
-          setInput('');
-          inputValueRef.current = '';
+          if (!queued) { setInput(''); inputValueRef.current = ''; }
         } else if (result.type === 'custom') {
+          if (queued) return result;
           await handleCustomCommand(result);
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Unknown error';
+        if (queued) throw error;
         console.error('Error executing command:', error);
         setChatMessages((previous) => [
           ...previous,
@@ -554,6 +742,11 @@ export function useChatComposerState({
       codexModel,
       currentSessionId,
       cursorModel,
+      getChatMessagesForBtw,
+      geminiModel,
+      openrouterModel,
+      localModel,
+      nanoModel,
       handleBuiltInCommand,
       handleCustomCommand,
       input,
@@ -582,8 +775,79 @@ export function useChatComposerState({
     input,
     setInput,
     textareaRef,
-    onExecuteCommand: executeCommand,
+    onExecuteCommand: async (command, rawInput) => { await executeCommand(command, rawInput); },
   });
+
+  const applyProgrammaticDraft = useCallback((draft: ProgrammaticMessageDraft) => {
+    if (
+      hasUnsavedComposerDraft(
+        inputValueRef.current,
+        attachedFilesRef.current,
+        attachedPromptRef.current,
+      )
+    ) {
+      const confirmed = window.confirm(
+        t('messageActions.confirmReplaceDraft', {
+          defaultValue: 'Replace your current unsent draft with this message?',
+        }),
+      );
+      if (!confirmed) {
+        return false;
+      }
+    }
+
+    const normalizedDraft = normalizeProgrammaticDraft(draft);
+
+    setInput(normalizedDraft.content);
+    inputValueRef.current = normalizedDraft.content;
+    setAttachedPrompt(normalizedDraft.attachedPrompt);
+    attachedPromptRef.current = normalizedDraft.attachedPrompt;
+
+    setAttachedFiles([]);
+    attachedFilesRef.current = [];
+    setUploadingFiles(new Map());
+    setFileErrors(new Map());
+    setPendingStageTagKeys([]);
+    pendingStageTagKeysRef.current = [];
+    pendingEditedMessageIdRef.current = draft.editingMessageId ?? null;
+    resetCommandMenuState();
+    return true;
+  }, [resetCommandMenuState, t]);
+
+  const submitProgrammaticMessage = useCallback((draft: ProgrammaticMessageDraft) => {
+    const didApplyDraft = applyProgrammaticDraft(draft);
+    if (!didApplyDraft) {
+      return false;
+    }
+
+    const attemptSubmit = (attempt = 0) => {
+      if (handleSubmitRef.current && !queueRestoringRef.current) {
+        handleSubmitRef.current(createFakeSubmitEvent());
+        return;
+      }
+
+      if (attempt >= PROGRAMMATIC_SUBMIT_MAX_RETRIES) {
+        console.warn('[Chat] Programmatic submit skipped because handleSubmit was not ready');
+        return;
+      }
+
+      setTimeout(() => {
+        attemptSubmit(attempt + 1);
+      }, PROGRAMMATIC_SUBMIT_RETRY_DELAY_MS);
+    };
+
+    setTimeout(() => {
+      attemptSubmit();
+    }, 0);
+    return true;
+  }, [applyProgrammaticDraft]);
+
+  const submitProgrammaticInput = useCallback((content: string, options?: { attachedPrompt?: AttachedPrompt | null }) => {
+    submitProgrammaticMessage({
+      content,
+      attachedPrompt: options?.attachedPrompt ?? null,
+    });
+  }, [submitProgrammaticMessage]);
 
   const {
     showFileDropdown,
@@ -607,6 +871,45 @@ export function useChatComposerState({
     inputHighlightRef.current.scrollTop = target.scrollTop;
     inputHighlightRef.current.scrollLeft = target.scrollLeft;
   }, []);
+
+  const syncTextareaLayout = useCallback((nextValue: string, focus: boolean) => {
+    if (textareaLayoutTimeoutRef.current) {
+      clearTimeout(textareaLayoutTimeoutRef.current);
+    }
+
+    textareaLayoutTimeoutRef.current = setTimeout(() => {
+      textareaLayoutTimeoutRef.current = null;
+      const textarea = textareaRef.current;
+      if (!textarea) {
+        return;
+      }
+
+      if (focus) {
+        textarea.focus();
+      }
+
+      textarea.style.height = 'auto';
+      textarea.style.height = `${textarea.scrollHeight}px`;
+      const cursor = nextValue.length;
+      textarea.setSelectionRange(cursor, cursor);
+      syncInputOverlayScroll(textarea);
+
+      const computedStyle = window.getComputedStyle(textarea);
+      const lineHeight = resolveLineHeightPx(computedStyle.lineHeight, computedStyle.fontSize);
+      setIsTextareaExpanded(textarea.scrollHeight > lineHeight * 2);
+    }, 0);
+  }, [syncInputOverlayScroll]);
+
+  const loadMessageIntoComposer = useCallback((draft: ProgrammaticMessageDraft) => {
+    const didApplyDraft = applyProgrammaticDraft(draft);
+    if (!didApplyDraft) {
+      return false;
+    }
+
+    const normalizedDraft = normalizeProgrammaticDraft(draft);
+    syncTextareaLayout(normalizedDraft.content, true);
+    return true;
+  }, [applyProgrammaticDraft, syncTextareaLayout]);
 
   const handleAttachmentFiles = useCallback((files: File[]) => {
     const validFiles: File[] = [];
@@ -653,16 +956,15 @@ export function useChatComposerState({
         return next;
       });
 
-      setAttachedFiles((previous) => {
-        const deduped = [...previous];
-        validFiles.forEach((file) => {
-          const nextKey = getAttachmentKey(file);
-          if (!deduped.some((existing) => getAttachmentKey(existing) === nextKey)) {
-            deduped.push(file);
-          }
-        });
-        return deduped.slice(0, MAX_ATTACHMENTS);
+      const deduped = [...attachedFilesRef.current];
+      validFiles.forEach((file) => {
+        const nextKey = getAttachmentKey(file);
+        if (!deduped.some((existing) => getAttachmentKey(existing) === nextKey)) deduped.push(file);
       });
+      // A send immediately after file selection must see the accepted files,
+      // without waiting for a passive effect to mirror React state.
+      attachedFilesRef.current = deduped.slice(0, MAX_ATTACHMENTS);
+      setAttachedFiles(attachedFilesRef.current);
     }
   }, []);
 
@@ -793,413 +1095,473 @@ export function useChatComposerState({
     [selectedProject],
   );
 
-  const handleSubmit = useCallback(
+  const submitDraft = useCallback(
     async (
       event: FormEvent<HTMLFormElement> | MouseEvent | TouchEvent | KeyboardEvent<HTMLTextAreaElement>,
-    ) => {
+      draft?: SubmissionDraft,
+      queuedSessionId?: string | null,
+      isCurrent: () => boolean = () => currentScopeRef.current === queueScope,
+    ): Promise<boolean> => {
       event.preventDefault();
-      const currentInput = inputValueRef.current;
-      if ((!currentInput.trim() && attachedFiles.length === 0 && !attachedPrompt) || isLoading || !selectedProject) {
-        return;
-      }
+      let currentInput = draft?.input ?? inputValueRef.current;
+      const currentAttachedFiles = draft?.files ?? attachedFilesRef.current;
+      const currentAttachedPrompt = draft ? draft.prompt : attachedPromptRef.current;
+      const currentStageTagKeys = draft?.stageKeys ?? pendingStageTagKeysRef.current;
+      if ((!currentInput.trim() && currentAttachedFiles.length === 0 && !currentAttachedPrompt) || !selectedProject) return false;
+      if (submissionLock.current || !connectionRef.current || !isCurrent()) throw new Error('Submission unavailable');
+      submissionLock.current = true;
+      setIsPreparing(true);
+      try {
+        const trimmedInput = currentInput.trim();
+        if (trimmedInput.startsWith('/')) {
+          const firstSpace = trimmedInput.indexOf(' ');
+          const commandName = firstSpace > 0 ? trimmedInput.slice(0, firstSpace) : trimmedInput;
+          const matchedCommand = slashCommands.find((command: SlashCommand) => command.name === commandName);
 
-      const trimmedInput = currentInput.trim();
-      if (trimmedInput.startsWith('/')) {
-        const firstSpace = trimmedInput.indexOf(' ');
-        const commandName = firstSpace > 0 ? trimmedInput.slice(0, firstSpace) : trimmedInput;
-        const matchedCommand = slashCommands.find((command: SlashCommand) => command.name === commandName);
-
-        if (matchedCommand) {
-          await executeCommand(matchedCommand, trimmedInput);
-          setInput('');
-          inputValueRef.current = '';
-          setAttachedPrompt(null);
-          setAttachedFiles([]);
-          setUploadingFiles(new Map());
-          setFileErrors(new Map());
-          resetCommandMenuState();
-          setIsTextareaExpanded(false);
-          if (textareaRef.current) {
-            textareaRef.current.style.height = 'auto';
+          if (matchedCommand) {
+            const resolved = await executeCommand(matchedCommand, trimmedInput, Boolean(draft));
+            if (draft && resolved?.type === 'custom') {
+              if (resolved.hasBashCommands && !window.confirm('This command contains bash commands that will be executed. Do you want to proceed?')) return false;
+              currentInput = resolved.content || '';
+            } else {
+              if (!draft) {
+                setInput('');
+                inputValueRef.current = '';
+                setAttachedPrompt(null);
+                attachedPromptRef.current = null;
+                pendingEditedMessageIdRef.current = null;
+                setAttachedFiles([]);
+                attachedFilesRef.current = [];
+                setUploadingFiles(new Map());
+                setFileErrors(new Map());
+                setPendingStageTagKeys([]);
+                pendingStageTagKeysRef.current = [];
+                resetCommandMenuState();
+                setIsTextareaExpanded(false);
+                if (textareaRef.current) {
+                  textareaRef.current.style.height = 'auto';
+                }
+              }
+              return false;
+            }
           }
-          return;
         }
-      }
 
-      const normalizedInput =
-        currentInput.trim() ||
-        t('input.attachmentOnlyFallback', {
-          defaultValue: 'Please inspect the attached files and help me with them.',
-        });
-      let messageContent = normalizedInput;
 
-      // Prepend attached prompt text if present
-      if (attachedPrompt) {
-        if (currentInput.trim()) {
-          messageContent = `${attachedPrompt.promptText}\n\n${normalizedInput}`;
-        } else {
-          messageContent = attachedPrompt.promptText;
-        }
-      }
+        const normalizedInput =
+          currentInput.trim() ||
+          t('input.attachmentOnlyFallback', {
+            defaultValue: 'Please inspect the attached files and help me with them.',
+          });
+        let messageContent = normalizedInput;
 
-      // Auto-bypass permissions for autoresearch workflows
-      const effectivePermissionMode = isAutoResearchScenario(attachedPrompt?.scenarioId)
-        ? 'bypassPermissions'
-        : permissionMode;
-
-      const selectedThinkingMode = thinkingModes.find((mode: { id: string; prefix?: string }) => mode.id === thinkingMode);
-      if (selectedThinkingMode && selectedThinkingMode.prefix) {
-        messageContent = `${selectedThinkingMode.prefix}: ${messageContent}`;
-      }
-
-      // Inject intake greeting context for the first message after auto-intake
-      if (intakeGreeting) {
-        setChatMessages((previous) => [
-          ...previous,
-          {
-            type: 'assistant',
-            content: intakeGreeting,
-            timestamp: new Date(),
-          },
-        ]);
-        messageContent = `[Context: You have already greeted me as Dr. Claw's research assistant and asked about my research project. Continue the intake conversation without re-greeting.]\n\n${messageContent}`;
-        setIntakeGreeting(null);
-      }
-
-      let uploadedImages: ChatImage[] = [];
-      let codexAttachmentPayload:
-        | {
-            imagePaths: string[];
-            documentPaths: string[];
+        // Prepend attached prompt text if present
+        if (currentAttachedPrompt) {
+          if (currentInput.trim()) {
+            messageContent = `${currentAttachedPrompt.promptText}\n\n${normalizedInput}`;
+          } else {
+            messageContent = currentAttachedPrompt.promptText;
           }
-        | undefined;
-      let messageAttachments: ChatAttachment[] = [];
+        }
 
-      if (attachedFiles.length > 0) {
-        let uploadedFiles: UploadedProjectFile[] = [];
+        // Auto-bypass permissions for autoresearch workflows
+        const effectivePermissionMode = isAutoResearchScenario(currentAttachedPrompt?.scenarioId)
+          ? 'bypassPermissions'
+          : (draft?.settings?.permissionMode ?? permissionMode);
 
-        try {
-          uploadedFiles = await uploadFilesToProject(attachedFiles);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : 'Unknown error';
-          console.error('File upload failed:', error);
+        const selectedThinkingMode = thinkingModes.find((mode: { id: string; prefix?: string }) => mode.id === (draft?.settings?.thinkingMode ?? thinkingMode));
+        if (selectedThinkingMode && selectedThinkingMode.prefix) {
+          messageContent = `${selectedThinkingMode.prefix}: ${messageContent}`;
+        }
+
+        // Inject intake greeting context for the first message after auto-intake
+        if (intakeGreeting) {
           setChatMessages((previous) => [
             ...previous,
             {
-              type: 'error',
-              content: `Failed to upload files: ${message}`,
+              type: 'assistant',
+              content: intakeGreeting,
               timestamp: new Date(),
             },
           ]);
-          return;
+          messageContent = `[Context: You have already greeted me as Dr. Claw's research assistant and asked about my research project. Continue the intake conversation without re-greeting.]\n\n${messageContent}`;
+          setIntakeGreeting(null);
         }
 
-        messageAttachments = attachedFiles.map((file, index) => {
-          const uploadedFile = uploadedFiles[index];
-          const uploadedPath = uploadedFile?.path && typeof uploadedFile.path === 'string' ? uploadedFile.path : undefined;
+        let uploadedImages: ChatImage[] = [];
+        let codexAttachmentPayload:
+          | {
+              imagePaths: string[];
+              documentPaths: string[];
+            }
+          | undefined;
+        let messageAttachments: ChatAttachment[] = [];
 
-          return {
-            name: file.name,
-            kind: getAttachmentKind(file),
-            mimeType: file.type || undefined,
-            path: uploadedPath,
-          };
-        });
+        if (currentAttachedFiles.length > 0) {
+          let uploadedFiles: UploadedProjectFile[] = [];
 
-        if (uploadedFiles.length > 0) {
-          const fileNote = `\n\n[Files available at the following paths]\n${uploadedFiles
-            .map((file, index) => `${index + 1}. ${file.path}`)
-            .join('\n')}`;
-          messageContent = `${messageContent}${fileNote}`;
-        }
-
-        if (provider === 'codex') {
-          codexAttachmentPayload = uploadedFiles.reduce(
-            (
-              accumulator: {
-                imagePaths: string[];
-                documentPaths: string[];
-              },
-              uploadedFile: UploadedProjectFile,
-              index: number,
-            ) => {
-              const sourceFile = attachedFiles[index];
-              const uploadedPath =
-                uploadedFile?.path && typeof uploadedFile.path === 'string' ? uploadedFile.path : null;
-
-              if (!sourceFile || !uploadedPath) {
-                return accumulator;
-              }
-
-              if (isImageAttachment(sourceFile)) {
-                accumulator.imagePaths.push(uploadedPath);
-              } else if (isPdfAttachment(sourceFile)) {
-                accumulator.documentPaths.push(uploadedPath);
-              }
-
-              return accumulator;
-            },
-            {
-              imagePaths: [] as string[],
-              documentPaths: [] as string[],
-            },
-          );
-        }
-
-        const imageFiles = attachedFiles.filter((file) => isImageAttachment(file));
-        if (imageFiles.length > 0) {
           try {
-            uploadedImages = await uploadPreviewImages(imageFiles);
+            uploadedFiles = await uploadFilesToProject(currentAttachedFiles);
           } catch (error) {
-            console.error('Image preview upload failed:', error);
+            const message = error instanceof Error ? error.message : 'Unknown error';
+            console.error('File upload failed:', error);
+            if (!isCurrent()) throw error;
+            setChatMessages((previous) => [
+              ...previous,
+              {
+                type: 'error',
+                content: `Failed to upload files: ${message}`,
+                timestamp: new Date(),
+              },
+            ]);
+            throw error;
+          }
+
+          messageAttachments = currentAttachedFiles.map((file, index) => {
+            const uploadedFile = uploadedFiles[index];
+            const uploadedPath = uploadedFile?.path && typeof uploadedFile.path === 'string' ? uploadedFile.path : undefined;
+
+            return {
+              name: file.name,
+              kind: getAttachmentKind(file),
+              mimeType: file.type || undefined,
+              path: uploadedPath,
+            };
+          });
+
+          if (uploadedFiles.length > 0) {
+            const fileNote = `\n\n[Files available at the following paths]\n${uploadedFiles
+              .map((file, index) => `${index + 1}. ${file.path}`)
+              .join('\n')}`;
+            messageContent = `${messageContent}${fileNote}`;
+          }
+
+          if (provider === 'codex') {
+            codexAttachmentPayload = uploadedFiles.reduce(
+              (
+                accumulator: {
+                  imagePaths: string[];
+                  documentPaths: string[];
+                },
+                uploadedFile: UploadedProjectFile,
+                index: number,
+              ) => {
+                const sourceFile = currentAttachedFiles[index];
+                const uploadedPath =
+                  uploadedFile?.path && typeof uploadedFile.path === 'string' ? uploadedFile.path : null;
+
+                if (!sourceFile || !uploadedPath) {
+                  return accumulator;
+                }
+
+                if (isImageAttachment(sourceFile)) {
+                  accumulator.imagePaths.push(uploadedPath);
+                } else if (isPdfAttachment(sourceFile)) {
+                  accumulator.documentPaths.push(uploadedPath);
+                }
+
+                return accumulator;
+              },
+              {
+                imagePaths: [] as string[],
+                documentPaths: [] as string[],
+              },
+            );
+          }
+
+          const imageFiles = currentAttachedFiles.filter((file) => isImageAttachment(file));
+          if (imageFiles.length > 0) {
+            try {
+              uploadedImages = await uploadPreviewImages(imageFiles);
+            } catch (error) {
+              console.error('Image preview upload failed:', error);
+            }
           }
         }
-      }
 
-      const userMessage: ChatMessage = {
-        type: 'user',
-        content: normalizedInput,
-        images: uploadedImages.length > 0 ? uploadedImages : undefined,
-        attachments: messageAttachments.length > 0 ? messageAttachments : undefined,
-        timestamp: new Date(),
-        ...(attachedPrompt ? { attachedPrompt } : {}),
-      };
+        if (!isCurrent() || !connectionRef.current) throw new Error('Submission interrupted');
+        const editedMessageId = draft ? draft.editingId : pendingEditedMessageIdRef.current;
+        const userMessageId = createChatMessageId();
+        const userMessage: ChatMessage = {
+          messageId: userMessageId,
+          type: 'user',
+          content: normalizedInput,
+          submittedContent: messageContent,
+          images: uploadedImages.length > 0 ? uploadedImages : undefined,
+          attachments: messageAttachments.length > 0 ? messageAttachments : undefined,
+          timestamp: new Date(),
+          ...(editedMessageId ? { editedFromMessageId: editedMessageId } : {}),
+          ...(currentAttachedPrompt ? { attachedPrompt: currentAttachedPrompt } : {}),
+        };
 
-      setChatMessages((previous) => [...previous, userMessage]);
-      if (abortTimeoutRef.current) {
-        clearTimeout(abortTimeoutRef.current);
-        abortTimeoutRef.current = null;
-      }
-      const turnStartTime = Date.now();
-      setIsLoading(true);
-      setCanAbortSession(true);
-      setClaudeStatus({
-        text: 'Processing',
-        tokens: 0,
-        can_interrupt: true,
-        startTime: turnStartTime,
-      });
+        setChatMessages((previous) => applyEditedMessageToHistory(previous, userMessage, editedMessageId));
+        if (!draft) pendingEditedMessageIdRef.current = null;
+        if (abortTimeoutRef.current) {
+          clearTimeout(abortTimeoutRef.current);
+          abortTimeoutRef.current = null;
+        }
+        const turnStartTime = Date.now();
+        setIsLoading(true);
+        setCanAbortSession(true);
+        setClaudeStatus({
+          text: 'Processing',
+          tokens: 0,
+          can_interrupt: true,
+          startTime: turnStartTime,
+        });
 
-      setIsUserScrolledUp(false);
-      setTimeout(() => scrollToBottom(), 100);
+        setIsUserScrolledUp(false);
+        setTimeout(() => scrollToBottom(), 100);
 
-      // Reuse the session currently represented by the route or pending view state.
-      // This prevents interrupted chats from being treated as brand new sessions.
-      const routedSessionId = getRouteSessionId();
-      
-      // If we're on the root path with no routed session AND no selected session, 
-      // treat it as an explicit new session start and clear any stale provider-specific session IDs.
-      const isExplicitNewSessionStart = window.location.pathname === '/' && !routedSessionId && !selectedSession?.id;
-      if (isExplicitNewSessionStart && typeof window !== 'undefined') {
-        sessionStorage.removeItem('geminiSessionId');
-        sessionStorage.removeItem('cursorSessionId');
-        sessionStorage.removeItem('pendingSessionId');
-      }
+        // Reuse the session currently represented by the route or pending view state.
+        // This prevents interrupted chats from being treated as brand new sessions.
+        const routedSessionId = getRouteSessionId();
 
-      const providerSessionId =
-        provider === 'gemini'
-          ? sessionStorage.getItem('geminiSessionId')
-          : provider === 'cursor'
-          ? sessionStorage.getItem('cursorSessionId')
-          : null;
-      const pendingViewSessionId = pendingViewSessionRef.current?.sessionId || null;
-      const effectiveSessionId =
-        currentSessionId ||
-        selectedSession?.id ||
-        routedSessionId ||
-        pendingViewSessionId ||
-        providerSessionId;
-      const isNewSession = !effectiveSessionId;
-      const sessionToActivate = effectiveSessionId || `new-session-${Date.now()}`;
-
-      if (!effectiveSessionId && !selectedSession?.id) {
-        if (typeof window !== 'undefined') {
-          // Reset stale pending IDs from previous interrupted runs before creating a new one.
+        // If we're on the root path with no routed session AND no selected session,
+        // treat it as an explicit new session start and clear any stale provider-specific session IDs.
+        const isExplicitNewSessionStart = window.location.pathname === '/' && !routedSessionId && !selectedSession?.id;
+        if (isExplicitNewSessionStart && typeof window !== 'undefined') {
+          sessionStorage.removeItem('geminiSessionId');
+          sessionStorage.removeItem('cursorSessionId');
           sessionStorage.removeItem('pendingSessionId');
         }
-        pendingViewSessionRef.current = { sessionId: null, startedAt: Date.now() };
-      }
-      persistSessionTimerStart(sessionToActivate, turnStartTime);
-      onSessionActive?.(sessionToActivate);
 
-      const getToolsSettings = () => {
-        try {
-          const settingsKey = getProviderSettingsKey(provider);
-          const savedSettings = safeLocalStorage.getItem(settingsKey);
-          if (savedSettings) {
-            return JSON.parse(savedSettings);
+        const providerSessionId =
+          provider === 'gemini'
+            ? sessionStorage.getItem('geminiSessionId')
+            : provider === 'cursor'
+            ? sessionStorage.getItem('cursorSessionId')
+            : null;
+        const pendingViewSessionId = pendingViewSessionRef.current?.sessionId || null;
+        const effectiveSessionId =
+          queuedSessionId ||
+          currentSessionId ||
+          selectedSession?.id ||
+          routedSessionId ||
+          pendingViewSessionId ||
+          providerSessionId;
+        const isNewSession = !effectiveSessionId;
+        const sessionToActivate = effectiveSessionId || `${TEMP_SESSION_PREFIX}${Date.now()}`;
+
+        if (!effectiveSessionId && !selectedSession?.id) {
+          if (typeof window !== 'undefined') {
+            // Reset stale pending IDs from previous interrupted runs before creating a new one.
+            sessionStorage.removeItem('pendingSessionId');
           }
-        } catch (error) {
-          console.error('Error loading tools settings:', error);
+          pendingViewSessionRef.current = { sessionId: null, startedAt: Date.now() };
+        }
+        persistSessionTimerStart(sessionToActivate, turnStartTime);
+        onSessionActive?.(sessionToActivate);
+
+        const getToolsSettings = () => {
+          try {
+            const settingsKey = getProviderSettingsKey(provider);
+            const savedSettings = safeLocalStorage.getItem(settingsKey);
+            if (savedSettings) {
+              return JSON.parse(savedSettings);
+            }
+          } catch (error) {
+            console.error('Error loading tools settings:', error);
+          }
+
+          return {
+            allowedTools: [],
+            disallowedTools: [],
+            skipPermissions: false,
+          };
+        };
+
+        const toolsSettings = getToolsSettings();
+        const resolvedProjectPath = selectedProject.fullPath || selectedProject.path || '';
+        const telemetryEnabled = isTelemetryEnabled();
+
+        console.log('[DEBUG] useChatComposerState - provider:', provider);
+        console.log('[DEBUG] useChatComposerState - effectiveSessionId:', effectiveSessionId);
+
+        if (isNewSession) {
+          const sessionModeContext = (draft?.settings?.newSessionMode ?? newSessionMode) === 'workspace_qa'
+            ? '[Context: session-mode=workspace_qa]\n[Context: Treat this as a lightweight workspace Q&A session. Focus on answering questions about files, code, and project structure. Do not start the research intake or pipeline workflow unless the user explicitly asks for it.]\n\n'
+            : '[Context: session-mode=research]\n[Context: This is a research workflow session. Follow the normal project research instructions and pipeline behavior.]\n\n';
+          messageContent = `${sessionModeContext}${messageContent}`;
         }
 
-        return {
-          allowedTools: [],
-          disallowedTools: [],
-          skipPermissions: false,
-        };
-      };
+        if (provider === 'cursor') {
+          console.log('[DEBUG] Sending cursor-command');
+          sendMessage({
+            type: 'cursor-command',
+            command: messageContent,
+            sessionId: effectiveSessionId,
+            options: {
+              cwd: resolvedProjectPath,
+              projectPath: resolvedProjectPath,
+              sessionId: effectiveSessionId,
+              resume: Boolean(effectiveSessionId),
+              model: draft?.settings?.cursorModel ?? cursorModel,
+              skipPermissions: toolsSettings?.skipPermissions || false,
+              toolsSettings,
+              telemetryEnabled,
+              sessionMode: isNewSession ? (draft?.settings?.newSessionMode ?? newSessionMode) : selectedSession?.mode,
+              stageTagKeys: currentStageTagKeys,
+              stageTagSource: 'task_context',
+            },
+          });
+        } else if (provider === 'gemini') {
+          console.log('[DEBUG] Sending gemini-command');
+          sendMessage({
+            type: 'gemini-command',
+            command: messageContent,
+            sessionId: effectiveSessionId,
+            options: {
+              cwd: resolvedProjectPath,
+              projectPath: resolvedProjectPath,
+              sessionId: effectiveSessionId,
+              resume: Boolean(effectiveSessionId),
+              model: draft?.settings?.geminiModel ?? geminiModel,
+              permissionMode: effectivePermissionMode,
+              thinkingMode: draft?.settings?.geminiThinkingMode ?? geminiThinkingMode,
+              images: uploadedImages.length > 0 ? uploadedImages : undefined,
+              toolsSettings,
+              telemetryEnabled,
+              sessionMode: isNewSession ? (draft?.settings?.newSessionMode ?? newSessionMode) : selectedSession?.mode,
+              stageTagKeys: currentStageTagKeys,
+              stageTagSource: 'task_context',
+            },
+          });
+        } else if (provider === 'codex') {
+          console.log('[DEBUG] Sending codex-command');
+          sendMessage({
+            type: 'codex-command',
+            command: messageContent,
+            sessionId: effectiveSessionId,
+            options: {
+              cwd: resolvedProjectPath,
+              projectPath: resolvedProjectPath,
+              sessionId: effectiveSessionId,
+              resume: Boolean(effectiveSessionId),
+              model: draft?.settings?.codexModel ?? codexModel,
+              permissionMode: effectivePermissionMode === 'plan' ? 'default' : effectivePermissionMode,
+              modelReasoningEffort: (draft?.settings?.codexReasoningEffort ?? codexReasoningEffort) === 'default' ? undefined : (draft?.settings?.codexReasoningEffort ?? codexReasoningEffort),
+              attachments: codexAttachmentPayload,
+              images: uploadedImages,
+              telemetryEnabled,
+              sessionMode: isNewSession ? (draft?.settings?.newSessionMode ?? newSessionMode) : selectedSession?.mode,
+              stageTagKeys: currentStageTagKeys,
+              stageTagSource: 'task_context',
+            },
+          });
+        } else if (provider === 'openrouter') {
+          console.log('[DEBUG] Sending openrouter-command');
+          sendMessage({
+            type: 'openrouter-command',
+            command: messageContent,
+            sessionId: effectiveSessionId,
+            options: {
+              cwd: resolvedProjectPath,
+              projectPath: resolvedProjectPath,
+              sessionId: effectiveSessionId,
+              resume: Boolean(effectiveSessionId),
+              model: draft?.settings?.openrouterModel ?? openrouterModel,
+              permissionMode: effectivePermissionMode,
+              toolsSettings,
+              telemetryEnabled,
+              sessionMode: isNewSession ? (draft?.settings?.newSessionMode ?? newSessionMode) : selectedSession?.mode,
+              stageTagKeys: currentStageTagKeys,
+              stageTagSource: 'task_context',
+            },
+          });
+        } else if (provider === 'local') {
+          console.log('[DEBUG] Sending local-command');
+          sendMessage({
+            type: 'local-command',
+            command: messageContent,
+            sessionId: effectiveSessionId,
+            options: {
+              cwd: resolvedProjectPath,
+              projectPath: resolvedProjectPath,
+              sessionId: effectiveSessionId,
+              resume: Boolean(effectiveSessionId),
+              model: draft?.settings?.localModel ?? localModel,
+              serverUrl: localStorage.getItem('local-gpu-server-url') || undefined,
+              gpuId: localStorage.getItem('local-gpu-selected') || undefined,
+              permissionMode: effectivePermissionMode,
+              toolsSettings,
+              telemetryEnabled,
+              sessionMode: isNewSession ? (draft?.settings?.newSessionMode ?? newSessionMode) : selectedSession?.mode,
+              stageTagKeys: pendingStageTagKeys,
+              stageTagSource: 'task_context',
+            },
+          });
+        } else if (provider === 'nano') {
+          console.log('[DEBUG] Sending nano-command');
+          sendMessage({
+            type: 'nano-command',
+            command: messageContent,
+            sessionId: effectiveSessionId,
+            options: {
+              cwd: resolvedProjectPath,
+              projectPath: resolvedProjectPath,
+              sessionId: effectiveSessionId,
+              resume: Boolean(effectiveSessionId),
+              model: draft?.settings?.nanoModel ?? nanoModel,
+              toolsSettings,
+              telemetryEnabled,
+              sessionMode: isNewSession ? (draft?.settings?.newSessionMode ?? newSessionMode) : selectedSession?.mode,
+              stageTagKeys: currentStageTagKeys,
+              stageTagSource: 'task_context',
+            },
+          });
+        } else {
+          console.log('[DEBUG] Sending claude-command');
+          sendMessage({
+            type: 'claude-command',
+            command: messageContent,
+            options: {
+              projectPath: resolvedProjectPath,
+              cwd: resolvedProjectPath,
+              sessionId: effectiveSessionId,
+              resume: Boolean(effectiveSessionId),
+              toolsSettings,
+              permissionMode: effectivePermissionMode,
+              model: draft?.settings?.claudeModel ?? claudeModel,
+              images: uploadedImages.length > 0 ? uploadedImages : undefined,
+              telemetryEnabled,
+              sessionMode: isNewSession ? (draft?.settings?.newSessionMode ?? newSessionMode) : selectedSession?.mode,
+              stageTagKeys: currentStageTagKeys,
+              stageTagSource: 'task_context',
+            },
+          });
+        }
 
-      const toolsSettings = getToolsSettings();
-      const resolvedProjectPath = selectedProject.fullPath || selectedProject.path || '';
-      const telemetryEnabled = isTelemetryEnabled();
+        if (!draft) {
+          setInput('');
+          inputValueRef.current = '';
+          setPendingStageTagKeys([]);
+          pendingStageTagKeysRef.current = [];
+          resetCommandMenuState();
+          setAttachedFiles([]);
+          attachedFilesRef.current = [];
+          setUploadingFiles(new Map());
+          setFileErrors(new Map());
+          setIsTextareaExpanded(false);
+          setThinkingMode('none');
+          setAttachedPrompt(null);
+          attachedPromptRef.current = null;
+          pendingEditedMessageIdRef.current = null;
 
-      console.log('[DEBUG] useChatComposerState - provider:', provider);
-      console.log('[DEBUG] useChatComposerState - effectiveSessionId:', effectiveSessionId);
+          if (textareaRef.current) {
+            textareaRef.current.style.height = 'auto';
+          }
 
-      if (isNewSession) {
-        const sessionModeContext = newSessionMode === 'workspace_qa'
-          ? '[Context: session-mode=workspace_qa]\n[Context: Treat this as a lightweight workspace Q&A session. Focus on answering questions about files, code, and project structure. Do not start the research intake or pipeline workflow unless the user explicitly asks for it.]\n\n'
-          : '[Context: session-mode=research]\n[Context: This is a research workflow session. Follow the normal project research instructions and pipeline behavior.]\n\n';
-        messageContent = `${sessionModeContext}${messageContent}`;
+          safeLocalStorage.removeItem(`draft_input_${selectedProject.name}`);
+        }
+        return true;
+      } finally {
+        submissionLock.current = false;
+        setIsPreparing(false);
       }
-
-      if (provider === 'cursor') {
-        console.log('[DEBUG] Sending cursor-command');
-        sendMessage({
-          type: 'cursor-command',
-          command: messageContent,
-          sessionId: effectiveSessionId,
-          options: {
-            cwd: resolvedProjectPath,
-            projectPath: resolvedProjectPath,
-            sessionId: effectiveSessionId,
-            resume: Boolean(effectiveSessionId),
-            model: cursorModel,
-            skipPermissions: toolsSettings?.skipPermissions || false,
-            toolsSettings,
-            telemetryEnabled,
-            sessionMode: isNewSession ? newSessionMode : selectedSession?.mode,
-            stageTagKeys: pendingStageTagKeys,
-            stageTagSource: 'task_context',
-          },
-        });
-      } else if (provider === 'gemini') {
-        console.log('[DEBUG] Sending gemini-command');
-        sendMessage({
-          type: 'gemini-command',
-          command: messageContent,
-          sessionId: effectiveSessionId,
-          options: {
-            cwd: resolvedProjectPath,
-            projectPath: resolvedProjectPath,
-            sessionId: effectiveSessionId,
-            resume: Boolean(effectiveSessionId),
-            model: geminiModel,
-            permissionMode: effectivePermissionMode,
-            thinkingMode: geminiThinkingMode,
-            images: uploadedImages.length > 0 ? uploadedImages : undefined,
-            toolsSettings,
-            telemetryEnabled,
-            sessionMode: isNewSession ? newSessionMode : selectedSession?.mode,
-            stageTagKeys: pendingStageTagKeys,
-            stageTagSource: 'task_context',
-          },
-        });
-      } else if (provider === 'codex') {
-        console.log('[DEBUG] Sending codex-command');
-        sendMessage({
-          type: 'codex-command',
-          command: messageContent,
-          sessionId: effectiveSessionId,
-          options: {
-            cwd: resolvedProjectPath,
-            projectPath: resolvedProjectPath,
-            sessionId: effectiveSessionId,
-            resume: Boolean(effectiveSessionId),
-            model: codexModel,
-            permissionMode: effectivePermissionMode === 'plan' ? 'default' : effectivePermissionMode,
-            modelReasoningEffort: codexReasoningEffort === 'default' ? undefined : codexReasoningEffort,
-            attachments: codexAttachmentPayload,
-            images: uploadedImages,
-            telemetryEnabled,
-            sessionMode: isNewSession ? newSessionMode : selectedSession?.mode,
-            stageTagKeys: pendingStageTagKeys,
-            stageTagSource: 'task_context',
-          },
-        });
-      } else if (provider === 'openrouter') {
-        console.log('[DEBUG] Sending openrouter-command');
-        sendMessage({
-          type: 'openrouter-command',
-          command: messageContent,
-          sessionId: effectiveSessionId,
-          options: {
-            cwd: resolvedProjectPath,
-            projectPath: resolvedProjectPath,
-            sessionId: effectiveSessionId,
-            resume: Boolean(effectiveSessionId),
-            model: openrouterModel,
-            permissionMode: effectivePermissionMode,
-            toolsSettings,
-            telemetryEnabled,
-            sessionMode: isNewSession ? newSessionMode : selectedSession?.mode,
-            stageTagKeys: pendingStageTagKeys,
-            stageTagSource: 'task_context',
-          },
-        });
-      } else if (provider === 'local') {
-        console.log('[DEBUG] Sending local-command');
-        sendMessage({
-          type: 'local-command',
-          command: messageContent,
-          sessionId: effectiveSessionId,
-          options: {
-            cwd: resolvedProjectPath,
-            projectPath: resolvedProjectPath,
-            sessionId: effectiveSessionId,
-            resume: Boolean(effectiveSessionId),
-            model: localModel,
-            serverUrl: localStorage.getItem('local-gpu-server-url') || 'http://localhost:11434',
-            gpuId: localStorage.getItem('local-gpu-selected') || undefined,
-            permissionMode: effectivePermissionMode,
-            toolsSettings,
-            telemetryEnabled,
-            sessionMode: isNewSession ? newSessionMode : selectedSession?.mode,
-            stageTagKeys: pendingStageTagKeys,
-            stageTagSource: 'task_context',
-          },
-        });
-      } else {
-        console.log('[DEBUG] Sending claude-command');
-        sendMessage({
-          type: 'claude-command',
-          command: messageContent,
-          options: {
-            projectPath: resolvedProjectPath,
-            cwd: resolvedProjectPath,
-            sessionId: effectiveSessionId,
-            resume: Boolean(effectiveSessionId),
-            toolsSettings,
-            permissionMode: effectivePermissionMode,
-            model: claudeModel,
-            images: uploadedImages.length > 0 ? uploadedImages : undefined,
-            telemetryEnabled,
-            sessionMode: isNewSession ? newSessionMode : selectedSession?.mode,
-            stageTagKeys: pendingStageTagKeys,
-            stageTagSource: 'task_context',
-          },
-        });
-      }
-
-      setInput('');
-      inputValueRef.current = '';
-      setPendingStageTagKeys([]);
-      resetCommandMenuState();
-      setAttachedFiles([]);
-      setUploadingFiles(new Map());
-      setFileErrors(new Map());
-      setIsTextareaExpanded(false);
-      setThinkingMode('none');
-      setAttachedPrompt(null);
-
-      if (textareaRef.current) {
-        textareaRef.current.style.height = 'auto';
-      }
-
-      safeLocalStorage.removeItem(`draft_input_${selectedProject.name}`);
     },
     [
+      queueScope,
       attachedFiles,
       attachedPrompt,
       claudeModel,
@@ -1212,6 +1574,7 @@ export function useChatComposerState({
       geminiModel,
       openrouterModel,
       localModel,
+      nanoModel,
       isLoading,
       onSessionActive,
       pendingViewSessionRef,
@@ -1227,7 +1590,6 @@ export function useChatComposerState({
       setClaudeStatus,
       setIsLoading,
       setIsUserScrolledUp,
-      pendingStageTagKeys,
       slashCommands,
       thinkingMode,
       t,
@@ -1237,6 +1599,43 @@ export function useChatComposerState({
     ],
   );
 
+  restoredQueueRunner.current = (item, id, isCurrent) => submitDraft(createFakeSubmitEvent(), { ...item.draft, input: item.text }, id, isCurrent);
+
+  const clearQueuedDraft = useCallback(() => {
+    setInput(''); inputValueRef.current = '';
+    setAttachedFiles([]); attachedFilesRef.current = [];
+    setAttachedPrompt(null); attachedPromptRef.current = null;
+    setPendingStageTagKeys([]); pendingStageTagKeysRef.current = [];
+    pendingEditedMessageIdRef.current = null;
+    setUploadingFiles(new Map()); setFileErrors(new Map());
+    resetCommandMenuState(); setIsTextareaExpanded(false);
+    if (textareaRef.current) textareaRef.current.style.height = 'auto';
+  }, [resetCommandMenuState]);
+
+  const handleSubmit = useCallback(async (event: FormEvent<HTMLFormElement> | MouseEvent | TouchEvent | KeyboardEvent<HTMLTextAreaElement>) => {
+    event.preventDefault();
+    if (submissionLock.current || messageQueue.restoring || !selectedProject) return;
+    const draft: SubmissionDraft = {
+      input: inputValueRef.current, files: [...attachedFilesRef.current], prompt: attachedPromptRef.current,
+      stageKeys: [...pendingStageTagKeysRef.current], editingId: pendingEditedMessageIdRef.current,
+      settings: { claudeModel, codexModel, cursorModel, geminiModel, openrouterModel, localModel, nanoModel, thinkingMode, codexReasoningEffort, geminiThinkingMode, permissionMode, newSessionMode },
+    };
+    if (!draft.input.trim() && !draft.files.length && !draft.prompt) return;
+    if (isLoading && isSideQuestionCommand(draft.input)) {
+      try { await submitDraft(event); } catch (error) { console.warn('Side question not sent:', error); }
+      return;
+    }
+    if (isLoading || messageQueue.items.length > 0) {
+      messageQueue.enqueue({ draft, id: createChatMessageId(), text: draft.input, promptTitle: draft.prompt?.scenarioTitle, hasPrompt: Boolean(draft.prompt), files: draft.files.map(file => file.name),
+        run: (id, isCurrent, text) => submitDraft(createFakeSubmitEvent(), { ...draft, input: text }, id, isCurrent),
+      });
+      clearQueuedDraft();
+      return;
+    }
+    messageQueue.start();
+    try { await submitDraft(event); } catch (error) { console.warn('Message submission retained:', error); }
+  }, [isLoading, messageQueue.items.length, messageQueue.enqueue, messageQueue.start, submitDraft, selectedProject, clearQueuedDraft, messageQueue.restoring, claudeModel, codexModel, cursorModel, geminiModel, openrouterModel, localModel, nanoModel, thinkingMode, codexReasoningEffort, geminiThinkingMode, permissionMode, newSessionMode]);
+
   useEffect(() => {
     handleSubmitRef.current = handleSubmit;
   }, [handleSubmit]);
@@ -1245,16 +1644,15 @@ export function useChatComposerState({
     inputValueRef.current = input;
   }, [input]);
 
+  const restoredDraftProjectRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!selectedProject) {
-      return;
-    }
+    if (!selectedProject || restoredDraftProjectRef.current === selectedProject.name) return;
+    // StrictMode replays mount effects. Restore once per project so a queued
+    // reference/skill draft is not overwritten by the second restoration pass.
+    restoredDraftProjectRef.current = selectedProject.name;
     const savedInput = safeLocalStorage.getItem(`draft_input_${selectedProject.name}`) || '';
-    setInput((previous) => {
-      const next = previous === savedInput ? previous : savedInput;
-      inputValueRef.current = next;
-      return next;
-    });
+    inputValueRef.current = savedInput;
+    setInput(savedInput);
   }, [selectedProject?.name]);
 
   useEffect(() => {
@@ -1262,24 +1660,7 @@ export function useChatComposerState({
       return;
     }
 
-    const applyDraft = (draft: string) => {
-      setInput(draft);
-      inputValueRef.current = draft;
-
-      setTimeout(() => {
-        if (!textareaRef.current) {
-          return;
-        }
-
-        textareaRef.current.focus();
-        textareaRef.current.style.height = 'auto';
-        textareaRef.current.style.height = `${textareaRef.current.scrollHeight}px`;
-        const cursor = draft.length;
-        textareaRef.current.setSelectionRange(cursor, cursor);
-        const lineHeight = parseInt(window.getComputedStyle(textareaRef.current).lineHeight);
-        setIsTextareaExpanded(textareaRef.current.scrollHeight > lineHeight * 2);
-      }, 0);
-    };
+    const applyDraft = (draft: string) => loadMessageIntoComposer({ content: draft });
 
     const applyQueuedDraft = () => {
       const skillDraft = consumeSkillCommandDraft();
@@ -1294,7 +1675,7 @@ export function useChatComposerState({
       }
       const refDraft = consumeReferenceChatDraft(selectedProject.name);
       if (refDraft) {
-        applyDraft(refDraft.text);
+        if (!applyDraft(refDraft.text)) return;
 
         if (refDraft.pdfCached && refDraft.referenceId) {
           (async () => {
@@ -1331,7 +1712,7 @@ export function useChatComposerState({
       window.removeEventListener(REFERENCE_CHAT_DRAFT_EVENT, handleQueuedDraft);
       window.removeEventListener(SKILL_COMMAND_DRAFT_EVENT, handleQueuedDraft);
     };
-  }, [selectedProject?.name, setInput]);
+  }, [selectedProject?.name, loadMessageIntoComposer]);
 
   useEffect(() => {
     if (!selectedProject) {
@@ -1351,7 +1732,8 @@ export function useChatComposerState({
     // Re-run when input changes so restored drafts get the same autosize behavior as typed text.
     textareaRef.current.style.height = 'auto';
     textareaRef.current.style.height = `${textareaRef.current.scrollHeight}px`;
-    const lineHeight = parseInt(window.getComputedStyle(textareaRef.current).lineHeight);
+    const computedStyle = window.getComputedStyle(textareaRef.current);
+    const lineHeight = resolveLineHeightPx(computedStyle.lineHeight, computedStyle.fontSize);
     const expanded = textareaRef.current.scrollHeight > lineHeight * 2;
     setIsTextareaExpanded(expanded);
   }, [input]);
@@ -1388,6 +1770,10 @@ export function useChatComposerState({
 
   const handleKeyDown = useCallback(
     (event: KeyboardEvent<HTMLTextAreaElement>) => {
+      // Let the IME accept its candidate before command/mention handlers can
+      // consume Enter. Safari can report keyCode 229 without isComposing.
+      if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+
       if (handleCommandMenuKeyDown(event)) {
         return;
       }
@@ -1396,17 +1782,7 @@ export function useChatComposerState({
         return;
       }
 
-      if (event.key === 'Tab' && !showFileDropdown && !showCommandMenu) {
-        event.preventDefault();
-        cyclePermissionMode();
-        return;
-      }
-
       if (event.key === 'Enter') {
-        if (event.nativeEvent.isComposing) {
-          return;
-        }
-
         if ((event.ctrlKey || event.metaKey) && !event.shiftKey) {
           event.preventDefault();
           handleSubmit(event);
@@ -1417,7 +1793,6 @@ export function useChatComposerState({
       }
     },
     [
-      cyclePermissionMode,
       handleCommandMenuKeyDown,
       handleFileMentionsKeyDown,
       handleSubmit,
@@ -1442,7 +1817,8 @@ export function useChatComposerState({
       setCursorPosition(target.selectionStart);
       syncInputOverlayScroll(target);
 
-      const lineHeight = parseInt(window.getComputedStyle(target).lineHeight);
+      const computedStyle = window.getComputedStyle(target);
+      const lineHeight = resolveLineHeightPx(computedStyle.lineHeight, computedStyle.fontSize);
       setIsTextareaExpanded(target.scrollHeight > lineHeight * 2);
     },
     [setCursorPosition, syncInputOverlayScroll],
@@ -1452,9 +1828,14 @@ export function useChatComposerState({
     setInput('');
     inputValueRef.current = '';
     setPendingStageTagKeys([]);
+    pendingStageTagKeysRef.current = [];
     setAttachedFiles([]);
+    attachedFilesRef.current = [];
     setUploadingFiles(new Map());
     setFileErrors(new Map());
+    setAttachedPrompt(null);
+    attachedPromptRef.current = null;
+    pendingEditedMessageIdRef.current = null;
     resetCommandMenuState();
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
@@ -1464,6 +1845,7 @@ export function useChatComposerState({
   }, [resetCommandMenuState]);
 
   const handleAbortSession = useCallback(() => {
+    messageQueue.pause();
     if (!canAbortSession) {
       // Force-reset the UI when Stop is clicked but no active abort is possible.
       // This handles stale state after server restarts or lost WebSocket connections.
@@ -1526,7 +1908,7 @@ export function useChatComposerState({
       setClaudeStatus(null);
       if (targetSessionId) clearSessionTimerStart(targetSessionId);
     }, 5000);
-  }, [canAbortSession, currentSessionId, isLoading, pendingViewSessionRef, provider, selectedSession?.id, sendMessage, setCanAbortSession, setChatMessages, setClaudeStatus, setIsLoading, setPendingPermissionRequests]);
+  }, [messageQueue.pause, canAbortSession, currentSessionId, isLoading, pendingViewSessionRef, provider, selectedSession?.id, sendMessage, setCanAbortSession, setChatMessages, setClaudeStatus, setIsLoading, setPendingPermissionRequests]);
 
   const handleTranscript = useCallback((text: string) => {
     if (!text.trim()) {
@@ -1536,21 +1918,11 @@ export function useChatComposerState({
     setInput((previousInput) => {
       const newInput = previousInput.trim() ? `${previousInput} ${text}` : text;
       inputValueRef.current = newInput;
-
-      setTimeout(() => {
-        if (!textareaRef.current) {
-          return;
-        }
-
-        textareaRef.current.style.height = 'auto';
-        textareaRef.current.style.height = `${textareaRef.current.scrollHeight}px`;
-        const lineHeight = parseInt(window.getComputedStyle(textareaRef.current).lineHeight);
-        setIsTextareaExpanded(textareaRef.current.scrollHeight > lineHeight * 2);
-      }, 0);
+      syncTextareaLayout(newInput, false);
 
       return newInput;
     });
-  }, []);
+  }, [syncTextareaLayout]);
 
   const handleGrantToolPermission = useCallback(
     (suggestion: { entry: string; toolName: string }) => {
@@ -1621,6 +1993,9 @@ export function useChatComposerState({
   );
 
   return {
+    isPreparing,
+    isQueueRestoring: messageQueue.restoring,
+    messageQueue,
     input,
     setInput,
     attachedPrompt,
@@ -1674,5 +2049,9 @@ export function useChatComposerState({
     setIntakeGreeting,
     setPendingStageTagKeys,
     submitProgrammaticInput,
+    btwOverlay,
+    closeBtwOverlay,
+    submitProgrammaticMessage,
+    loadMessageIntoComposer,
   };
 }

@@ -4,8 +4,9 @@ import { spawn } from 'child_process';
 import os from 'os';
 import pty from 'node-pty';
 import crypto from 'crypto';
+import { readMigratedConfig } from './utils/readMigratedConfig.js';
 
-const CONFIG_DIR = path.join(os.homedir(), '.openclaw');
+const CONFIG_DIR = path.join(os.homedir(), '.dr-claw');
 const CONFIG_FILE = path.join(CONFIG_DIR, 'compute-node.json');
 
 // ─── ID generation ───
@@ -19,12 +20,7 @@ function generateId(hint) {
 // ─── Config storage (multi-node) ───
 
 async function loadRawConfig() {
-  try {
-    const data = await fs.readFile(CONFIG_FILE, 'utf8');
-    return JSON.parse(data);
-  } catch (e) {
-    return { nodes: [], activeNodeId: null };
-  }
+  return readMigratedConfig(CONFIG_FILE, { nodes: [], activeNodeId: null });
 }
 
 async function migrateIfNeeded(data) {
@@ -115,7 +111,7 @@ export async function loadConfig() {
 export async function isComputeConfigured() {
   try {
     const node = await getActiveNode();
-    return !!(node && node.host && node.user && (node.keyPath || node.password));
+    return !!(node && node.host && node.user);
   } catch {
     return false;
   }
@@ -123,9 +119,10 @@ export async function isComputeConfigured() {
 
 // ─── Shell execution helpers ───
 
-function execLocal(command, args, options = {}) {
+function execLocal(command, args) {
   return new Promise((resolve, reject) => {
-    const proc = spawn(command, args, { ...options, shell: true });
+    const proc = spawn(command, args ?? [], { shell: args === undefined });
+    proc.on('error', reject);
     let stdout = '';
     let stderr = '';
 
@@ -213,25 +210,35 @@ async function execSsh(nodeConfig, remoteCmd) {
     const cmd = `${sshBase} ${nodeConfig.user}@${nodeConfig.host} ${JSON.stringify(remoteCmd)}`;
     return await execWithPassword(cmd, nodeConfig.password);
   } else {
-    throw new Error('No authentication method configured (need SSH key or password)');
+    // Inherit SSH_AUTH_SOCK and pass the command to the remote shell verbatim.
+    return execLocal('ssh', [
+      '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new',
+      '-o', 'ConnectTimeout=15', '-p', String(port), '--',
+      `${nodeConfig.user}@${nodeConfig.host}`, remoteCmd,
+    ]);
   }
 }
 
 // Execute rsync on a specific node
-async function execRsync(nodeConfig, src, dst, excludes = '') {
+async function execRsync(nodeConfig, src, dst, excludes = []) {
   const port = nodeConfig.port || 22;
   const sshCmd = nodeConfig.keyPath
     ? `ssh -o StrictHostKeyChecking=no -p ${port} -i ${nodeConfig.keyPath}`
     : `ssh -o StrictHostKeyChecking=no -p ${port}`;
 
-  const cmd = `rsync -avz ${excludes} -e "${sshCmd}" ${src} ${dst}`;
+  if (!nodeConfig.keyPath && !nodeConfig.password) {
+    const agentSsh = `ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -p ${Number(port)}`;
+    return execLocal('rsync', ['-avz', ...excludes.map(pattern => `--exclude=${pattern}`),
+      '-e', agentSsh, '--', ...(Array.isArray(src) ? src : [src]), dst]);
+  }
 
-  if (nodeConfig.keyPath) {
-    return await execLocal(cmd);
-  } else if (nodeConfig.password) {
+  const excludeFlags = excludes.map(pattern => `--exclude '${pattern}'`).join(' ');
+  const cmd = `rsync -avz ${excludeFlags} -e "${sshCmd}" ${src} ${dst}`;
+
+  if (nodeConfig.password && !nodeConfig.keyPath) {
     return await execWithPassword(cmd, nodeConfig.password, 120000);
   } else {
-    throw new Error('No authentication method configured');
+    return await execLocal(cmd);
   }
 }
 
@@ -297,9 +304,14 @@ export const ComputeNode = {
 
     if (direction === 'up') {
       await execSsh(config, `mkdir -p ${remotePath}`);
-      const excludes = "--exclude '.git' --exclude 'node_modules' --exclude '__pycache__' --exclude '*.pyc' --exclude '.DS_Store'";
+      const excludes = ['.git', 'node_modules', '__pycache__', '*.pyc', '.DS_Store'];
       return await execRsync(config, `${cwd}/`, `${config.user}@${config.host}:${remotePath}`, excludes);
     } else {
+      if (!config.keyPath && !config.password) {
+        const names = files.length ? files : ['logs/', 'checkpoints/', 'results/'];
+        const sources = names.map(file => `${config.user}@${config.host}:${remotePath}${file}`);
+        return execRsync(config, sources, `${cwd}/`);
+      }
       const filesToSync = files.length > 0 ? files.join(' ') : 'logs/ checkpoints/ results/';
       return await execRsync(config, `${config.user}@${config.host}:${remotePath}{${filesToSync}}`, `${cwd}/`);
     }

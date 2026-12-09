@@ -2,6 +2,7 @@
   <img src="public/dr-claw.png" alt="Dr. Claw" width="128" height="128">
   <h1>Dr. Claw: 面向科研全流程的通用 AI 研究助手</h1>
   <p><strong>在一个工作区里完成研究规划、执行与写作。</strong></p>
+  <p>🎉 <strong>论文被 <a href="https://2026.emnlp.org/">EMNLP 2026</a> System Demonstrations 接收</strong></p>
 </div>
 
 <p align="center">
@@ -10,6 +11,12 @@
 </a>
 <a href="https://openlair.github.io/dr-claw">
 <img src="https://img.shields.io/badge/%F0%9F%8C%90-%E4%B8%BB%E9%A1%B5-2563EB?style=for-the-badge" alt="主页" />
+</a>
+<a href="https://aclanthology.org/2026.emnlp-demos.82/">
+<img src="https://img.shields.io/badge/EMNLP%202026-System%20Demos-1F6FEB?style=for-the-badge" alt="EMNLP 2026 System Demonstrations" />
+</a>
+<a href="https://arxiv.org/abs/2609.00365">
+<img src="https://img.shields.io/badge/arXiv-2609.00365-B31B1B?style=for-the-badge&logo=arxiv&logoColor=white" alt="arXiv" />
 </a>
 <a href="https://www.npmjs.com/package/dr-claw">
 <img src="https://img.shields.io/npm/v/dr-claw?style=for-the-badge&logo=npm&color=CB3837" alt="npm version" />
@@ -35,6 +42,9 @@
 <p align="center">
   <a href="./README.md">English</a> | <a href="./README.zh-CN.md">中文</a>
 </p>
+
+> [!NOTE]
+> **在关注 Anthropic 刚发布的 [Claude Science](https://www.anthropic.com/news/claude-science-ai-workbench)（2026 年 6 月 30 日上线）？** Dr. Claw 从 **2026 年 2 月**起就在践行同样的愿景——而且完全**开源**、**模型无关**（Claude Code、Gemini CLI、Codex，另可通过 OpenRouter 使用数百种模型），跑在**你自己的机器**上，数据和 GPU 都由你掌控。它覆盖科研全生命周期——调研 → 想法生成 → 实验 → 论文写作 → 幻灯片与成果宣传——而不止于计算分析。免费使用，无需订阅。
 
 ## 目录
 
@@ -65,6 +75,26 @@ Dr. Claw 是一个面向不同研究方向的通用 AI 研究助手，帮助研�
   <img src="public/screenshots/screenshot_v1_2.png" alt="Dr. Claw 对话界面" width="1000">
 </p>
 
+<details>
+<summary><strong>📰 新闻看板</strong> — 聚合 arXiv、HuggingFace、GitHub、微信公众号、X、小红书的统一信息流</summary>
+
+<p>按来源筛选、配置研究方向，无需离开工作区即可掌握领域动态——覆盖 arXiv、HuggingFace（Daily Papers + 模型 / 数据集 / Spaces）、GitHub 热门与最新仓库、微信公众号（通过 RSSHub）、X 和小红书。</p>
+<p align="center">
+  <img src="public/screenshots/dr-claw-newsfeed.png" alt="Dr. Claw 多源新闻看板" width="1000">
+</p>
+
+</details>
+
+<details>
+<summary><strong>📚 技能库</strong> — 100+ 内置研究技能，由 Agent 自动发现并调用</summary>
+
+<p>覆盖想法生成、代码调研、实验开发与分析、论文写作、审稿回复、成果交付等环节——Agent 在执行任务时会自动发现并应用相应技能，作为任务级辅助贯穿整个研究流程。</p>
+<p align="center">
+  <img src="public/screenshots/dr-claw-skillsLib.png" alt="Dr. Claw 技能库界面" width="1000">
+</p>
+
+</details>
+
 
 <details>
 <summary><strong>理念：杠杆化认知</strong></summary>
@@ -79,6 +109,10 @@ Dr. Claw 是一个面向不同研究方向的通用 AI 研究助手，帮助研�
 
 ## 最新动态
 
+- 🩹 **v1.3.1：新会话修复** `2026-11-10` — 新会话的第一条消息不会再消失，并且总是从 Research 模式开始。
+- 🧩 **v1.3.0：自选 skills，侧栏更紧凑** `2026-11-06` — 新的卡片式技能库可以选择默认启用哪些 skill（全局或按项目），首次启动时也可以选预设。内置技能库精简到 121 个可用的 skill，自己导入的 skill 放在应用外面，升级不会丢。左侧栏每个项目和会话只占一行，并能搜索会话内容；Files 面板改成紧凑的文件树。安装或升级后第一次打开也能稳定加载了。
+- 🧭 **v1.2.0：研究工作台全新设计** `2026-11-05` — 以项目为中心的工作区，更简洁的对话输入框和统一的控件。桌面应用自动登录，本地模型除 Ollama 外还支持 vLLM 和 SGLang。从 [GitHub Releases](https://github.com/OpenLAIR/dr-claw/releases/latest) 下载。
+- 🎉 **论文被 EMNLP 2026 接收** `2026-08-22` — 我们的论文 [*Dr. Claw: An AI Scientist Workspace for Vibe Research*](https://arxiv.org/abs/2609.00365) 被 **[EMNLP 2026](https://2026.emnlp.org/) System Demonstrations** 接收！欢迎在匈牙利布达佩斯（2026 年 10 月 24–29 日）现场看我们的 Demo。
 - 🧪 **Auto Research Hub** `2026-04-08` — 一键启动全自动科研！选工具包、点配置、选工作流——然后去睡觉，醒来收论文。支持 ARIS、Autoresearch、DeepScientist 三大工具包，从 idea 到 paper 全程无人值守。
 - 🖥️ **桌面应用 & npx** `2026-04-06` — Dr. Claw 现已支持原生桌面应用！从 [GitHub Releases](https://github.com/OpenLAIR/dr-claw/releases) 下载 `.dmg` / `.exe`，或运行 `npx dr-claw` 零配置一键启动。
 - 🗂️ **多标签侧边栏** `2026-04-06` — Research Lab 和文件浏览器合并为右侧可切换标签页，所有信息一目了然。
@@ -161,9 +195,26 @@ Dr. Claw 是一个面向不同研究方向的通用 AI 研究助手，帮助研�
 
 ## 快速开始
 
-> **桌面应用（Beta）：** 想跳过以下安装步骤？可以直接从 [GitHub Releases](https://github.com/OpenLAIR/dr-claw/releases) 下载最新的 `.dmg`（macOS）或 `.exe`（Windows）安装包运行。桌面应用目前为 Beta 版本 — 如需更稳定的体验，请按照下方完整安装步骤操作。
+### 推荐：桌面应用
+
+使用 Dr. Claw 最简单的方式是桌面应用：应用会自己启动服务，不需要在终端或浏览器里配置，打开后自动登录。
+
+1. 从[最新版本](https://github.com/OpenLAIR/dr-claw/releases/latest)下载对应平台的安装包：
+   - **macOS（Apple Silicon）：** `Dr.Claw-<版本号>-mac-arm64.dmg`
+   - **Windows（x64）：** `Dr.Claw-<版本号>-win-x64.exe`
+2. 安装并打开。
+   - **macOS：** 把 Dr. Claw 拖进"应用程序"。应用暂未经过 Apple 公证，第一次打开可能提示"已损坏"或"无法验证开发者"。在终端运行一次下面的命令，再重新打开即可：
+     ```bash
+     xattr -dr com.apple.quarantine "/Applications/Dr. Claw.app"
+     ```
+   - **Windows：** 如果 SmartScreen 提示"Windows 已保护你的电脑"，点击 **更多信息** → **仍要运行**。
+3. 按首次启动向导连接至少一个智能体（Claude Code、Codex 或 Gemini），之后可在 **设置 → 智能体** 中修改。
+
+Intel Mac 和 Linux 暂无安装包。想用最新版本请从源码安装（方式二）；npx（方式一）也能用，但装到的可能是较旧的版本。
 
 ### 前置要求
+
+以下要求只针对下面的方式一和方式二。桌面应用自带运行环境，不需要安装 Node.js 或构建工具。
 
 - [Node.js](https://nodejs.org/) v20 或更高版本（**推荐 v22 LTS**，见 `.nvmrc`）
 - 至少安装并配置以下 CLI 工具之一：
@@ -175,7 +226,7 @@ Dr. Claw 是一个面向不同研究方向的通用 AI 研究助手，帮助研�
 
 Cursor Agent 支持正在开发中，即将推出。
 
-### 方式一：npx 一键启动（推荐）
+### 方式一：npx 一键启动
 
 无需克隆仓库或手动配置，直接运行：
 
@@ -191,6 +242,8 @@ dr-claw
 ```
 
 打开浏览器访问 `http://localhost:3001`，创建账户即可开始使用。
+
+> **注意：** npm 上的版本可能落后于桌面版。可以用 `npm view dr-claw version` 和[最新版本](https://github.com/OpenLAIR/dr-claw/releases/latest)对比；如果 npm 上的更旧，想用最新功能请改用桌面应用或源码安装。
 
 ### 方式二：从源码安装（开发者）
 
@@ -548,7 +601,7 @@ Dr. Claw 会从 `.env` 读取本地配置。对大多数用户来说，只需要
 - `PORT`：后端服务端口
 - `VITE_PORT`：前端开发服务器端口
 - `HOST`：前后端服务绑定地址
-- `JWT_SECRET`：当你要把 Dr. Claw 暴露到 localhost 之外时必须设置
+- `JWT_SECRET`：可选；首次启动时会自动生成随机密钥并保存在数据库同目录。只有需要自行控制该值时才设置
 - `WORKSPACES_ROOT`：新项目工作区的默认根目录
 
 完整环境变量说明和部署注意事项见 [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)。
@@ -794,6 +847,8 @@ Dr. Claw 当前以生成后的 **Pipeline Task List** 作为执行流水线。
 项目内置了 **100+ 个 skills**（位于 `skills/`），用于辅助科研任务，包括 idea 探索、代码调研、实验开发/分析、论文写作、审阅与交付等。
 Agent 会自动发现这些 skills，并在任务执行过程中按需调用。
 
+在任一阶段，你都可以通过 [managing-obsidian-notes](skills/managing-obsidian-notes/SKILL.md) 将研究笔记保存到 Obsidian 仓库、查找论文摘要或整理项目。此可选技能需要启用 [Obsidian 桌面端命令行工具](https://obsidian.md/help/cli)。
+
 </details>
 
 ## Claude Code 插件
@@ -922,18 +977,56 @@ Dr. Claw 完全响应式设计。在移动设备上：
 
 ## 引用
 
-如果这个项目对你的研究有帮助，欢迎引用我们的工作：
+Dr. Claw 的设计与评测发表于论文 **[Dr. Claw: An AI Scientist Workspace for Vibe Research](https://aclanthology.org/2026.emnlp-demos.82/)**（**EMNLP 2026 System Demonstrations**，[ACL Anthology](https://aclanthology.org/2026.emnlp-demos.82/) · [arXiv:2609.00365](https://arxiv.org/abs/2609.00365)）。机器可读引用元数据见 [`CITATION.cff`](CITATION.cff)。如果这个项目对你的研究有帮助，欢迎引用我们的工作：
+
+```bibtex
+@inproceedings{song-etal-2026-dr,
+    title = "Dr. Claw: An {AI} Scientist Workspace for Vibe Research",
+    author = "Song, Dingjie  and
+      Zhang, Hanrong  and
+      Liu, Dawei  and
+      Liu, Yixin  and
+      Li, Zongxia  and
+      Yuan, Zhengqing  and
+      Zhang, Siqi  and
+      Zou, Henry Peng  and
+      Yan, Zhiling  and
+      Zhang, Yuxuan  and
+      Ye, Yanfang  and
+      Yu, Philip S.  and
+      Sun, Lichao",
+    editor = "Agrawal, Sweta  and
+      Abad, Alberto",
+    booktitle = "Proceedings of the 2026 Conference on Empirical Methods in Natural Language Processing: System Demonstrations",
+    month = oct,
+    year = "2026",
+    address = "Budapest, Hungary",
+    publisher = "Association for Computational Linguistics",
+    url = "https://aclanthology.org/2026.emnlp-demos.82/",
+    doi = "10.18653/2026.emnlp-demos.82",
+    pages = "868--879",
+    ISBN = "979-8-89176-461-3"
+}
+```
+
+<details>
+<summary>arXiv 预印本 BibTeX</summary>
 
 ```bibtex
 @misc{song2026drclaw,
-  author       = {Dingjie Song and Hanrong Zhang and Dawei Liu and Yixin Liu and Zongxia Li and Zhengqing Yuan and Siqi Zhang and Lichao Sun},
-  title        = {Dr. Claw: An AI Research Workspace from Idea to Paper},
-  year         = {2026},
-  organization = {GitHub},
-  url          = {https://github.com/OpenLAIR/dr-claw},
-  homepage     = {https://openlair.github.io/dr-claw},
+  title         = {Dr. Claw: An AI Scientist Workspace for Vibe Research},
+  author        = {Dingjie Song and Hanrong Zhang and Dawei Liu and Yixin Liu and Zongxia Li and Zhengqing Yuan and Siqi Zhang and Henry Peng Zou and Zhiling Yan and Yuxuan Zhang and Yanfang Ye and Philip S. Yu and Lichao Sun},
+  year          = {2026},
+  eprint        = {2609.00365},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.AI},
+  doi           = {10.48550/arXiv.2609.00365},
+  url           = {https://arxiv.org/abs/2609.00365},
+  note          = {Accepted to EMNLP 2026 System Demonstrations},
 }
 ```
+
+</details>
 
 ## 致谢
 

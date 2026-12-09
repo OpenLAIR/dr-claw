@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import CodeMirror from '@uiw/react-codemirror';
 import { javascript } from '@codemirror/lang-javascript';
 import { python } from '@codemirror/lang-python';
@@ -11,17 +11,20 @@ import { StreamLanguage } from '@codemirror/language';
 import { EditorView, showPanel, ViewPlugin } from '@codemirror/view';
 import { unifiedMergeView, getChunks } from '@codemirror/merge';
 import { showMinimap } from '@replit/codemirror-minimap';
-import { X, Save, Download, Maximize2, Minimize2, Settings as SettingsIcon, FileText, MessageSquarePlus } from 'lucide-react';
+import { X, Save, Download, Maximize2, Minimize2, Settings as SettingsIcon, FileText, MessageSquarePlus, ExternalLink } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import rehypeRaw from 'rehype-raw';
+import { normalizeLatexDelimiters } from '../utils/latexNormalizer';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { oneDark as prismOneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
-import { api } from '../utils/api';
+import { api, authenticatedFetch } from '../utils/api';
 import { useTranslation } from 'react-i18next';
 import { Eye, Code2 } from 'lucide-react';
+import JsonTreeViewer from './JsonTreeViewer';
+import MarkdownSelectionPopup from './MarkdownSelectionPopup';
 
 // Custom .env file syntax highlighting
 const envLanguage = StreamLanguage.define({
@@ -101,43 +104,178 @@ function MarkdownCodeBlock({ inline, className, children, ...props }) {
   );
 }
 
-const markdownPreviewComponents = {
-  code: MarkdownCodeBlock,
-  blockquote: ({ children }) => (
-    <blockquote className="border-l-4 border-gray-300 dark:border-gray-600 pl-4 italic text-gray-600 dark:text-gray-400 my-2">
-      {children}
-    </blockquote>
-  ),
-  a: ({ href, children }) => (
-    <a href={href} className="text-blue-600 dark:text-blue-400 hover:underline" target="_blank" rel="noopener noreferrer">
-      {children}
-    </a>
-  ),
-  table: ({ children }) => (
-    <div className="overflow-x-auto my-2">
-      <table className="min-w-full border-collapse border border-gray-200 dark:border-gray-700">{children}</table>
-    </div>
-  ),
-  thead: ({ children }) => <thead className="bg-gray-50 dark:bg-gray-800">{children}</thead>,
-  th: ({ children }) => (
-    <th className="px-3 py-2 text-left text-sm font-semibold border border-gray-200 dark:border-gray-700">{children}</th>
-  ),
-  td: ({ children }) => (
-    <td className="px-3 py-2 align-top text-sm border border-gray-200 dark:border-gray-700">{children}</td>
-  ),
-};
+/**
+ * Link component with hover tooltip for local .md links (Think Mode results).
+ * Shows Open / Delete actions on hover.
+ */
+function MdLinkWithTooltip({ href, children, onOpenLinkedFile, onDeleteLink }) {
+  const [showTooltip, setShowTooltip] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const tooltipTimeout = useRef(null);
+  const containerRef = useRef(null);
 
-function MarkdownPreview({ content }) {
+  const isLocalMd = href && !href.startsWith('http') && !href.startsWith('//') && href.endsWith('.md');
+
+  const handleMouseEnter = () => {
+    if (!isLocalMd) return;
+    clearTimeout(tooltipTimeout.current);
+    setShowTooltip(true);
+  };
+
+  const handleMouseLeave = () => {
+    tooltipTimeout.current = setTimeout(() => {
+      setShowTooltip(false);
+      setConfirmDelete(false);
+    }, 200);
+  };
+
+  const handleTooltipEnter = () => {
+    clearTimeout(tooltipTimeout.current);
+  };
+
+  const handleTooltipLeave = () => {
+    tooltipTimeout.current = setTimeout(() => {
+      setShowTooltip(false);
+      setConfirmDelete(false);
+    }, 200);
+  };
+
+  useEffect(() => {
+    return () => clearTimeout(tooltipTimeout.current);
+  }, []);
+
+  if (!isLocalMd) {
+    return (
+      <a href={href} className="text-blue-600 dark:text-blue-400 hover:underline" target="_blank" rel="noopener noreferrer">
+        {children}
+      </a>
+    );
+  }
+
+  return (
+    <span className="relative inline-block" ref={containerRef}>
+      <a
+        href="#"
+        className="text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+        onMouseEnter={handleMouseEnter}
+        onMouseLeave={handleMouseLeave}
+        onClick={(e) => {
+          e.preventDefault();
+          onOpenLinkedFile?.(href);
+        }}
+      >
+        {children}
+      </a>
+      {showTooltip && (
+        <div
+          className="absolute z-[60] bottom-full left-1/2 -translate-x-1/2 mb-1.5"
+          onMouseEnter={handleTooltipEnter}
+          onMouseLeave={handleTooltipLeave}
+        >
+          <div className="bg-white dark:bg-gray-800 rounded-lg shadow-xl border border-gray-200 dark:border-gray-600 px-1 py-1 flex items-center gap-1 whitespace-nowrap">
+            {!confirmDelete ? (
+              <>
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenLinkedFile?.(href);
+                  }}
+                  className="flex items-center gap-1 px-2 py-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/30 rounded transition-colors"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  Open
+                </button>
+                <div className="w-px h-4 bg-gray-200 dark:bg-gray-600" />
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setConfirmDelete(true);
+                  }}
+                  className="flex items-center gap-1 px-2 py-1 text-xs font-medium text-red-500 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/30 rounded transition-colors"
+                >
+                  <X className="w-3 h-3" />
+                  Delete
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="text-xs text-gray-600 dark:text-gray-300 px-1">Delete this note?</span>
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDeleteLink?.(href, children);
+                    setShowTooltip(false);
+                    setConfirmDelete(false);
+                  }}
+                  className="px-2 py-1 text-xs font-medium text-white bg-red-500 hover:bg-red-600 rounded transition-colors"
+                >
+                  Confirm
+                </button>
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setConfirmDelete(false);
+                  }}
+                  className="px-2 py-1 text-xs font-medium text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-700 rounded transition-colors"
+                >
+                  Cancel
+                </button>
+              </>
+            )}
+          </div>
+          {/* Arrow pointing down */}
+          <div className="absolute top-full left-1/2 -translate-x-1/2 -mt-px">
+            <div className="w-2 h-2 rotate-45 bg-white dark:bg-gray-800 border-r border-b border-gray-200 dark:border-gray-600" />
+          </div>
+        </div>
+      )}
+    </span>
+  );
+}
+
+function buildMarkdownComponents(onOpenLinkedFile, onDeleteLink) {
+  return {
+    code: MarkdownCodeBlock,
+    blockquote: ({ children }) => (
+      <blockquote className="border-l-4 border-gray-300 dark:border-gray-600 pl-4 italic text-gray-600 dark:text-gray-400 my-2">
+        {children}
+      </blockquote>
+    ),
+    a: ({ href, children }) => (
+      <MdLinkWithTooltip href={href} onOpenLinkedFile={onOpenLinkedFile} onDeleteLink={onDeleteLink}>
+        {children}
+      </MdLinkWithTooltip>
+    ),
+    table: ({ children }) => (
+      <div className="overflow-x-auto my-2">
+        <table className="min-w-full border-collapse border border-gray-200 dark:border-gray-700">{children}</table>
+      </div>
+    ),
+    thead: ({ children }) => <thead className="bg-gray-50 dark:bg-gray-800">{children}</thead>,
+    th: ({ children }) => (
+      <th className="px-3 py-2 text-left text-sm font-semibold border border-gray-200 dark:border-gray-700">{children}</th>
+    ),
+    td: ({ children }) => (
+      <td className="px-3 py-2 align-top text-sm border border-gray-200 dark:border-gray-700">{children}</td>
+    ),
+  };
+}
+
+function MarkdownPreview({ content, onOpenLinkedFile, onDeleteLink }) {
   const remarkPlugins = useMemo(() => [remarkGfm, remarkMath], []);
   const rehypePlugins = useMemo(() => [rehypeRaw, rehypeKatex], []);
+  const components = useMemo(
+    () => buildMarkdownComponents(onOpenLinkedFile, onDeleteLink),
+    [onOpenLinkedFile, onDeleteLink]
+  );
 
   return (
     <ReactMarkdown
       remarkPlugins={remarkPlugins}
       rehypePlugins={rehypePlugins}
-      components={markdownPreviewComponents}
+      components={components}
     >
-      {content}
+      {normalizeLatexDelimiters(content ?? '')}
     </ReactMarkdown>
   );
 }
@@ -149,8 +287,12 @@ const UNSUPPORTED_EXTENSIONS = new Set([
   'bin', 'exe', 'dll', 'npy', 'npz', 'pkl', 'pt', 'pth', 'ckpt', 'onnx',
 ]);
 
-function CodeEditor({ file, onClose, projectPath, selectedProject = null, onStartWorkspaceQa = null, isSidebar = false, isExpanded = false, onToggleExpand = null, onPopOut = null }) {
+function CodeEditor({ file, onClose, projectPath, selectedProject = null, onStartWorkspaceQa = null, displayMode = undefined, isSidebar = false, isExpanded = false, onToggleExpand = null, onPopOut = null }) {
   const { t } = useTranslation(['codeEditor', 'common']);
+  const resolvedDisplayMode = displayMode || (isSidebar ? 'sidebar' : 'modal');
+  const isSidebarMode = resolvedDisplayMode === 'sidebar';
+  const isModalMode = resolvedDisplayMode === 'modal';
+  const isEmbeddedMode = resolvedDisplayMode === 'embedded';
   const [content, setContent] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -173,32 +315,41 @@ function CodeEditor({ file, onClose, projectPath, selectedProject = null, onStar
   const [fontSize, setFontSize] = useState(() => {
     return localStorage.getItem('codeEditorFontSize') || '12';
   });
-  const [markdownPreview, setMarkdownPreview] = useState(() => {
+  const [viewMode, setViewMode] = useState(() => {
     const ext = file?.name?.split('.').pop()?.toLowerCase();
-    return ext === 'md' || ext === 'markdown';
+    return ['md', 'markdown', 'json', 'html', 'htm'].includes(ext) ? 'preview' : 'edit';
   });
   const [candidates, setCandidates] = useState(null);
   const [resolvedPath, setResolvedPath] = useState(null);
+  const [overlayContent, setOverlayContent] = useState(null); // { content, title }
   const editorRef = useRef(null);
   const abortRef = useRef(null);
+  const markdownPreviewRef = useRef(null);
+  const savedScrollTopRef = useRef(0);
 
   const handleAbortAndClose = () => {
     abortRef.current?.abort();
     onClose();
   };
 
+  // File type detection
+  const fileExt = useMemo(() => file.name.split('.').pop()?.toLowerCase() || '', [file.name]);
+
   // Check if file is markdown
   const isMarkdownFile = useMemo(() => {
     const ext = file.name.split('.').pop()?.toLowerCase();
     return ext === 'md' || ext === 'markdown';
   }, [file.name]);
-
-  // File type detection
-  const fileExt = useMemo(() => file.name.split('.').pop()?.toLowerCase() || '', [file.name]);
+  const isJsonFile = useMemo(() => fileExt === 'json', [fileExt]);
+  const isHtmlFile = useMemo(() => fileExt === 'html' || fileExt === 'htm', [fileExt]);
   const isPdf = useMemo(() => fileExt === 'pdf', [fileExt]);
   const isImage = useMemo(() => IMAGE_EXTENSIONS.has(fileExt), [fileExt]);
   const isUnsupported = useMemo(() => UNSUPPORTED_EXTENSIONS.has(fileExt), [fileExt]);
   const isBinary = isPdf || isImage;
+  const supportsPreviewMode = useMemo(
+    () => !isBinary && !isUnsupported && (isMarkdownFile || isJsonFile || isHtmlFile),
+    [isBinary, isUnsupported, isMarkdownFile, isJsonFile, isHtmlFile],
+  );
   const [blobUrl, setBlobUrl] = useState(null);
   const absoluteFilePath = useMemo(() => {
     if (!file?.path) {
@@ -230,12 +381,97 @@ function CodeEditor({ file, onClose, projectPath, selectedProject = null, onStar
     );
   };
 
+  const handleStartSessionFromSelection = (prompt, _mode) => {
+    if (!selectedProject || !onStartWorkspaceQa) return;
+    onStartWorkspaceQa(selectedProject, prompt);
+  };
+
+  // Handle opening a linked .md file (Think Mode result) in the overlay
+  const handleOpenLinkedFile = useCallback(async (href) => {
+    if (!href || !file.projectName) return;
+    try {
+      // Resolve relative href to full path
+      const currentPath = resolvedPath || file.path;
+      const lastSlash = currentPath.lastIndexOf('/');
+      const dir = lastSlash >= 0 ? currentPath.substring(0, lastSlash + 1) : '';
+      const linkedPath = `${dir}${href}`;
+
+      const res = await authenticatedFetch(
+        `/api/projects/${file.projectName}/files/content?path=${encodeURIComponent(linkedPath)}`
+      );
+      if (!res.ok) throw new Error(`Failed to load: ${res.status}`);
+      const text = await res.text();
+      // Save current scroll position before switching to overlay
+      if (markdownPreviewRef.current) {
+        savedScrollTopRef.current = markdownPreviewRef.current.scrollTop;
+      }
+      setOverlayContent({ content: text, title: href });
+      // Scroll to top so the linked file starts at the beginning
+      if (markdownPreviewRef.current) {
+        markdownPreviewRef.current.scrollTop = 0;
+      }
+    } catch (err) {
+      console.error('Failed to open linked file:', err);
+    }
+  }, [file.projectName, file.path, resolvedPath]);
+
+  // Handle deleting a linked .md file and removing the hyperlink from content
+  const handleDeleteLink = useCallback(async (href, linkText) => {
+    if (!href || !file.projectName) return;
+    try {
+      // Resolve the linked file path
+      const currentPath = resolvedPath || file.path;
+      const lastSlash = currentPath.lastIndexOf('/');
+      const dir = lastSlash >= 0 ? currentPath.substring(0, lastSlash + 1) : '';
+      const linkedPath = `${dir}${href}`;
+
+      // Remove the hyperlink from content first (so failure leaves orphan file, not broken link)
+      const escapedHref = href.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+      // Use functional updater to avoid stale closure over content
+      let updatedContent = null;
+      setContent((prev) => {
+        // First, try to remove entire annotation lines (> 📎 [text](href) generated by Think/Research mode)
+        const annotationPattern = new RegExp(
+          `\\n> 📎 \\[[^\\]]*?\\]\\(${escapedHref}\\)\\n?`,
+          'g'
+        );
+        let result = prev.replace(annotationPattern, '\n');
+
+        // If no annotation line was removed, fall back to inline link removal: [text](href) → text
+        if (result === prev) {
+          const linkPattern = new RegExp(
+            `\\[([^\\]]*?)\\]\\(${escapedHref}\\)`,
+            'g'
+          );
+          result = prev.replace(linkPattern, '$1');
+        }
+        updatedContent = result !== prev ? result : null;
+        return result;
+      });
+
+      // Auto-save the updated content, then delete the linked file
+      if (updatedContent !== null) {
+        try {
+          await api.saveFile(file.projectName, resolvedPath || file.path, updatedContent);
+        } catch (saveErr) {
+          console.error('Failed to save after link removal:', saveErr);
+        }
+      }
+
+      // Delete the linked file after link is removed
+      await api.deleteFile(file.projectName, linkedPath);
+    } catch (err) {
+      console.error('Failed to delete linked file:', err);
+    }
+  }, [file.projectName, file.path, resolvedPath]);
+
   // Reset disambiguation state when file changes
   useEffect(() => {
     setResolvedPath(null);
     setCandidates(null);
     const ext = file?.name?.split('.').pop()?.toLowerCase();
-    setMarkdownPreview(ext === 'md' || ext === 'markdown');
+    setViewMode(['md', 'markdown', 'json', 'html', 'htm'].includes(ext) ? 'preview' : 'edit');
   }, [file?.path, file?.name]);
 
   // Create minimap extension with chunk-based gutters
@@ -304,7 +540,7 @@ function CodeEditor({ file, onClose, projectPath, selectedProject = null, onStar
   }, [file.diffInfo, showDiff]);
 
   // Whether toolbar has any buttons worth showing
-  const hasToolbarButtons = !!(file.diffInfo || (isSidebar && onPopOut) || (isSidebar && onToggleExpand));
+  const hasToolbarButtons = !!(file.diffInfo || (isSidebarMode && onPopOut) || (isSidebarMode && onToggleExpand));
 
   // Create editor toolbar panel - only when there are buttons to show
   const editorToolbarPanel = useMemo(() => {
@@ -363,7 +599,7 @@ function CodeEditor({ file, onClose, projectPath, selectedProject = null, onStar
         }
 
         // Pop out button (only in sidebar mode with onPopOut)
-        if (isSidebar && onPopOut) {
+        if (isSidebarMode && onPopOut) {
           toolbarHTML += `
             <button class="cm-toolbar-btn cm-popout-btn" title="Open in modal">
               <svg width="16" height="16" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -374,7 +610,7 @@ function CodeEditor({ file, onClose, projectPath, selectedProject = null, onStar
         }
 
         // Expand button (only in sidebar mode)
-        if (isSidebar && onToggleExpand) {
+        if (isSidebarMode && onToggleExpand) {
           toolbarHTML += `
             <button class="cm-toolbar-btn cm-expand-btn" title="${isExpanded ? t('toolbar.collapse') : t('toolbar.expand')}">
               <svg width="16" height="16" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -430,14 +666,14 @@ function CodeEditor({ file, onClose, projectPath, selectedProject = null, onStar
           });
         }
 
-        if (isSidebar && onPopOut) {
+        if (isSidebarMode && onPopOut) {
           const popoutBtn = dom.querySelector('.cm-popout-btn');
           popoutBtn?.addEventListener('click', () => {
             onPopOut();
           });
         }
 
-        if (isSidebar && onToggleExpand) {
+        if (isSidebarMode && onToggleExpand) {
           const expandBtn = dom.querySelector('.cm-expand-btn');
           expandBtn?.addEventListener('click', () => {
             onToggleExpand();
@@ -455,7 +691,7 @@ function CodeEditor({ file, onClose, projectPath, selectedProject = null, onStar
     };
 
     return [showPanel.of(createPanel)];
-  }, [file.diffInfo, showDiff, isSidebar, isExpanded, onToggleExpand, onPopOut]);
+  }, [file.diffInfo, showDiff, isSidebarMode, isExpanded, onToggleExpand, onPopOut]);
 
   // Get language extension based on file extension
   const getLanguageExtension = (filename) => {
@@ -717,8 +953,18 @@ function CodeEditor({ file, onClose, projectPath, selectedProject = null, onStar
             }
           `}
         </style>
-        {isSidebar ? (
+        {isSidebarMode ? (
           <div className="w-full h-full flex items-center justify-center bg-background relative">
+            <button onClick={handleAbortAndClose} className="absolute top-2 right-2 p-1 hover:bg-gray-100 dark:hover:bg-gray-800 rounded z-10">
+              <X className="w-4 h-4 text-gray-500" />
+            </button>
+            <div className="flex items-center gap-3">
+              <div className="animate-spin rounded-full h-6 w-6 border-b-2 border-blue-600"></div>
+              <span className="text-gray-900 dark:text-white">{t('loading', { fileName: file.name })}</span>
+            </div>
+          </div>
+        ) : isEmbeddedMode ? (
+          <div className="w-full h-full bg-background p-8 flex items-center justify-center relative">
             <button onClick={handleAbortAndClose} className="absolute top-2 right-2 p-1 hover:bg-gray-100 dark:hover:bg-gray-800 rounded z-10">
               <X className="w-4 h-4 text-gray-500" />
             </button>
@@ -778,12 +1024,26 @@ function CodeEditor({ file, onClose, projectPath, selectedProject = null, onStar
       </div>
     );
 
-    if (isSidebar) {
+    if (isSidebarMode) {
       return (
         <div className="w-full h-full flex flex-col bg-background relative">
           <button onClick={onClose} className="absolute top-2 right-2 p-1 hover:bg-gray-100 dark:hover:bg-gray-800 rounded z-10">
             <X className="w-4 h-4 text-gray-500" />
           </button>
+          {pickerContent}
+        </div>
+      );
+    }
+
+    if (isEmbeddedMode) {
+      return (
+        <div className="w-full h-full bg-white dark:bg-gray-900 flex flex-col">
+          <div className="flex items-center justify-between px-4 py-2 border-b border-gray-200 dark:border-gray-700">
+            <span className="text-sm font-medium text-gray-900 dark:text-white truncate">{file.name}</span>
+            <button onClick={onClose} className="p-1 hover:bg-gray-100 dark:hover:bg-gray-800 rounded">
+              <X className="w-4 h-4 text-gray-500" />
+            </button>
+          </div>
           {pickerContent}
         </div>
       );
@@ -877,19 +1137,21 @@ function CodeEditor({ file, onClose, projectPath, selectedProject = null, onStar
           }
         `}
       </style>
-      <div className={isSidebar ?
-        'w-full h-full flex flex-col' :
-        `fixed inset-0 z-[9999] ${
-          // Mobile: native fullscreen, Desktop: modal with backdrop
-          'md:bg-black/50 md:flex md:items-center md:justify-center md:p-4'
-        } ${isFullscreen ? 'md:p-0' : ''}`}>
-        <div className={isSidebar ?
-          'bg-background flex flex-col w-full h-full' :
-          `bg-background shadow-2xl flex flex-col ${
-          // Mobile: always fullscreen, Desktop: modal sizing
-          'w-full h-full md:rounded-lg md:shadow-2xl' +
-          (isFullscreen ? ' md:w-full md:h-full md:rounded-none' : ' md:w-full md:max-w-6xl md:h-[80vh] md:max-h-[80vh]')
-        }`}>
+      <div className={isSidebarMode
+        ? 'w-full h-full flex flex-col'
+        : isEmbeddedMode
+          ? 'absolute inset-0 z-40 flex flex-col bg-background'
+          : `fixed inset-0 z-[9999] ${
+              'md:bg-black/50 md:flex md:items-center md:justify-center md:p-4'
+            } ${isFullscreen ? 'md:p-0' : ''}`}>
+        <div className={isSidebarMode
+          ? 'bg-background flex flex-col w-full h-full'
+          : isEmbeddedMode
+            ? 'bg-background flex flex-col w-full h-full'
+            : `bg-background shadow-2xl flex flex-col ${
+                'w-full h-full md:rounded-lg md:shadow-2xl' +
+                (isFullscreen ? ' md:w-full md:h-full md:rounded-none' : ' md:w-full md:max-w-6xl md:h-[80vh] md:max-h-[80vh]')
+              }`}>
         {/* Header */}
         <div className="flex items-center justify-between px-3 py-1.5 border-b border-border flex-shrink-0 min-w-0">
           <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -917,17 +1179,17 @@ function CodeEditor({ file, onClose, projectPath, selectedProject = null, onStar
               </button>
             )}
 
-            {!isBinary && !isUnsupported && isMarkdownFile && (
+            {supportsPreviewMode && (
               <button
-                onClick={() => setMarkdownPreview(!markdownPreview)}
+                onClick={() => setViewMode((current) => (current === 'preview' ? 'edit' : 'preview'))}
                 className={`p-1.5 rounded-md min-w-[36px] min-h-[36px] md:min-w-0 md:min-h-0 flex items-center justify-center transition-colors ${
-                  markdownPreview
+                  viewMode === 'preview'
                     ? 'text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-900/30'
                     : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-gray-800'
                 }`}
-                title={markdownPreview ? t('actions.editMarkdown') : t('actions.previewMarkdown')}
+                title={viewMode === 'preview' ? t('actions.editFile') : t('actions.previewFile')}
               >
-                {markdownPreview ? <Code2 className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                {viewMode === 'preview' ? <Code2 className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
               </button>
             )}
 
@@ -970,7 +1232,7 @@ function CodeEditor({ file, onClose, projectPath, selectedProject = null, onStar
               </button>
             )}
 
-            {!isSidebar && (
+            {isModalMode && (
               <button
                 onClick={toggleFullscreen}
                 className="hidden md:flex p-1.5 text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white rounded-md hover:bg-gray-100 dark:hover:bg-gray-800 items-center justify-center"
@@ -1004,11 +1266,79 @@ function CodeEditor({ file, onClose, projectPath, selectedProject = null, onStar
             <div className="h-full overflow-auto flex items-center justify-center bg-muted/30 p-4">
               <img src={blobUrl} alt={file.name} className="max-w-full max-h-full object-contain rounded" />
             </div>
-          ) : markdownPreview && isMarkdownFile ? (
-            <div className="h-full overflow-y-auto bg-white dark:bg-gray-900">
-              <div className="max-w-4xl mx-auto px-8 py-6 prose prose-sm dark:prose-invert prose-headings:font-semibold prose-a:text-blue-600 dark:prose-a:text-blue-400 prose-code:text-sm prose-pre:bg-gray-900 prose-img:rounded-lg max-w-none">
-                <MarkdownPreview content={content} />
+          ) : viewMode === 'preview' && isMarkdownFile ? (
+            <div className="h-full overflow-y-auto bg-white dark:bg-gray-900 relative" ref={markdownPreviewRef}>
+              {/* Overlay: linked file view */}
+              {overlayContent && (
+                <>
+                  <div className="sticky top-0 z-30 flex items-center justify-between px-4 py-2 bg-blue-50 dark:bg-blue-900/30 border-b border-blue-200 dark:border-blue-700">
+                    <span className="text-xs font-medium text-blue-700 dark:text-blue-300 truncate">
+                      {overlayContent.title}
+                    </span>
+                    <button
+                      onClick={() => {
+                        setOverlayContent(null);
+                        // Restore scroll position to where the user was before opening the overlay
+                        requestAnimationFrame(() => {
+                          if (markdownPreviewRef.current) {
+                            markdownPreviewRef.current.scrollTop = savedScrollTopRef.current;
+                          }
+                        });
+                      }}
+                      className="flex items-center gap-1 px-2 py-0.5 text-xs text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-800/50 rounded transition-colors"
+                    >
+                      <X className="w-3 h-3" />
+                      Close
+                    </button>
+                  </div>
+                  <div className="max-w-4xl mx-auto px-8 py-6 prose prose-sm dark:prose-invert prose-headings:font-semibold prose-a:text-blue-600 dark:prose-a:text-blue-400 prose-code:text-sm prose-pre:bg-gray-900 prose-img:rounded-lg max-w-none">
+                    <MarkdownPreview content={overlayContent.content} />
+                  </div>
+                </>
+              )}
+              {/* Original file + selection popup: hidden while overlay is open, but always mounted */}
+              <div style={{ display: overlayContent ? 'none' : undefined }}>
+                <div className="max-w-4xl mx-auto px-8 py-6 prose prose-sm dark:prose-invert prose-headings:font-semibold prose-a:text-blue-600 dark:prose-a:text-blue-400 prose-code:text-sm prose-pre:bg-gray-900 prose-img:rounded-lg max-w-none">
+                  <MarkdownPreview content={content} onOpenLinkedFile={handleOpenLinkedFile} onDeleteLink={handleDeleteLink} />
+                </div>
+                <MarkdownSelectionPopup
+                  containerRef={markdownPreviewRef}
+                  onStartSession={handleStartSessionFromSelection}
+                  onOpenOverlay={(overlay) => {
+                    if (markdownPreviewRef.current) {
+                      savedScrollTopRef.current = markdownPreviewRef.current.scrollTop;
+                    }
+                    setOverlayContent(overlay);
+                    requestAnimationFrame(() => {
+                      if (markdownPreviewRef.current) markdownPreviewRef.current.scrollTop = 0;
+                    });
+                  }}
+                  projectName={file.projectName}
+                  mdContent={content}
+                  onContentChange={setContent}
+                  filePath={resolvedPath || file.path}
+                  onSaveFile={async (newContent) => {
+                    try {
+                      await api.saveFile(file.projectName, resolvedPath || file.path, newContent);
+                    } catch (err) {
+                      console.error('Auto-save failed:', err);
+                    }
+                  }}
+                />
               </div>
+            </div>
+          ) : viewMode === 'preview' && isJsonFile ? (
+            <div className="h-full overflow-auto bg-[radial-gradient(circle_at_top_left,rgba(56,189,248,0.08),transparent_28%),linear-gradient(180deg,rgba(248,250,252,0.92),rgba(255,255,255,0.94))] p-4 dark:bg-[radial-gradient(circle_at_top_left,rgba(14,165,233,0.10),transparent_28%),linear-gradient(180deg,rgba(15,23,42,0.98),rgba(2,6,23,0.98))]">
+              <JsonTreeViewer content={content} defaultExpandDepth={1} className="min-h-full" />
+            </div>
+          ) : viewMode === 'preview' && isHtmlFile ? (
+            <div className="h-full overflow-auto bg-muted/20 p-4">
+              <iframe
+                title={file.name}
+                srcDoc={content}
+                sandbox="allow-scripts allow-same-origin"
+                className="h-full min-h-[42rem] w-full rounded-2xl border border-border/60 bg-white shadow-sm"
+              />
             </div>
           ) : (
             <CodeMirror

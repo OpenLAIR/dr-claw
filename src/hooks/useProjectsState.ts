@@ -1,10 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { NavigateFunction } from 'react-router-dom';
 import { api } from '../utils/api';
+import { isTemporarySessionId } from '../constants/session';
+import { isRecentlyActiveSession, updateSessionActivity } from '../utils/sessionRetention';
 import { queueWorkspaceQaDraft } from '../utils/workspaceQa';
 import { queueReferenceChatDraft } from '../utils/referenceChatDraft';
 import type { Reference } from '../components/references/types';
 import { formatReferenceChatPrompt } from '../components/references/types';
+import {
+  isSessionMode,
+  nextNewSessionMode,
+  persistNewSessionMode,
+  readStoredNewSessionMode,
+  type NewSessionModeEvent,
+} from '../utils/newSessionMode';
 import type {
   AppSocketMessage,
   AppTab,
@@ -16,6 +25,7 @@ import type {
   ProjectsUpdatedMessage,
   PendingAutoIntake,
   SessionMode,
+  SessionNavigationSource,
   SessionProvider,
   SessionTag,
   TrashProject,
@@ -28,28 +38,6 @@ declare global {
     refreshTrashProjects?: () => Promise<void>;
   }
 }
-
-const SESSION_MODE_STORAGE_KEY = 'dr-claw-new-session-mode';
-
-const isSessionMode = (value: string | null | undefined): value is SessionMode =>
-  value === 'research' || value === 'workspace_qa';
-
-const readStoredNewSessionMode = (): SessionMode => {
-  if (typeof window === 'undefined') {
-    return 'research';
-  }
-
-  const stored = window.sessionStorage.getItem(SESSION_MODE_STORAGE_KEY);
-  return isSessionMode(stored) ? stored : 'research';
-};
-
-const persistNewSessionMode = (mode: SessionMode) => {
-  if (typeof window === 'undefined') {
-    return;
-  }
-
-  window.sessionStorage.setItem(SESSION_MODE_STORAGE_KEY, mode);
-};
 
 type UseProjectsStateArgs = {
   sessionId?: string;
@@ -88,6 +76,7 @@ const projectsHaveChanges = (
       nextProject.displayName !== prevProject.displayName ||
       nextProject.fullPath !== prevProject.fullPath ||
       serialize(nextProject.sessionMeta) !== serialize(prevProject.sessionMeta) ||
+      serialize(nextProject.taskmaster) !== serialize(prevProject.taskmaster) ||
       serialize(nextProject.sessions) !== serialize(prevProject.sessions);
 
     if (baseChanged) {
@@ -103,7 +92,8 @@ const projectsHaveChanges = (
       serialize(nextProject.codexSessions) !== serialize(prevProject.codexSessions) ||
       serialize(nextProject.geminiSessions) !== serialize(prevProject.geminiSessions) ||
       serialize(nextProject.openrouterSessions) !== serialize(prevProject.openrouterSessions) ||
-      serialize(nextProject.localSessions) !== serialize(prevProject.localSessions)
+      serialize(nextProject.localSessions) !== serialize(prevProject.localSessions) ||
+      serialize(nextProject.nanoSessions) !== serialize(prevProject.nanoSessions)
     );
   });
 };
@@ -116,6 +106,7 @@ const getProjectSessions = (project: Project): ProjectSession[] => {
     ...(project.geminiSessions ?? []),
     ...(project.openrouterSessions ?? []),
     ...(project.localSessions ?? []),
+    ...(project.nanoSessions ?? []),
   ];
 };
 
@@ -178,6 +169,7 @@ const applySessionTagsToProject = (
   const nextGeminiSessions = applySessionTagsToList(project.geminiSessions, detail, 'gemini');
   const nextOpenrouterSessions = applySessionTagsToList(project.openrouterSessions, detail, 'openrouter');
   const nextLocalSessions = applySessionTagsToList(project.localSessions, detail, 'local');
+  const nextNanoSessions = applySessionTagsToList(project.nanoSessions, detail, 'nano');
 
   if (
     nextClaudeSessions === project.sessions &&
@@ -185,7 +177,8 @@ const applySessionTagsToProject = (
     nextCodexSessions === project.codexSessions &&
     nextGeminiSessions === project.geminiSessions &&
     nextOpenrouterSessions === project.openrouterSessions &&
-    nextLocalSessions === project.localSessions
+    nextLocalSessions === project.localSessions &&
+    nextNanoSessions === project.nanoSessions
   ) {
     return project;
   }
@@ -198,6 +191,7 @@ const applySessionTagsToProject = (
     geminiSessions: nextGeminiSessions,
     openrouterSessions: nextOpenrouterSessions,
     localSessions: nextLocalSessions,
+    nanoSessions: nextNanoSessions,
   };
 };
 
@@ -237,11 +231,11 @@ const isUpdateAdditive = (
   );
 };
 
-  const buildTransientSession = (
-    sessionId: string,
-    provider: ProjectSession['__provider'] = 'claude',
-    projectName?: string,
-  ): ProjectSession => ({
+const buildTransientSession = (
+  sessionId: string,
+  provider: ProjectSession['__provider'] = 'claude',
+  projectName?: string,
+): ProjectSession => ({
     id: sessionId,
     name: 'Auto Research Session',
     summary: 'Auto Research Session',
@@ -251,6 +245,10 @@ const isUpdateAdditive = (
     createdAt: new Date().toISOString(),
     lastActivity: new Date().toISOString(),
   });
+
+export const resolveSessionNavigationSource = (
+  source?: SessionNavigationSource,
+): SessionNavigationSource => source ?? 'user';
 
 export function useProjectsState({
   sessionId,
@@ -263,9 +261,15 @@ export function useProjectsState({
   const [trashProjects, setTrashProjects] = useState<TrashProject[]>([]);
   const [selectedProject, setSelectedProject] = useState<Project | null>(null);
   const [selectedSession, setSelectedSession] = useState<ProjectSession | null>(null);
+  const sessionActivityRef = useRef(new Map<string, number>());
+  useEffect(() => {
+    updateSessionActivity(sessionActivityRef.current, activeSessions, Date.now());
+  }, [activeSessions]);
+  const [sessionNavigationSource, setSessionNavigationSource] = useState<SessionNavigationSource>('user');
   const [activeTab, setActiveTab] = useState<AppTab>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [isLoadingProjects, setIsLoadingProjects] = useState(true);
+  const [projectsError, setProjectsError] = useState(false);
   const [isLoadingTrashProjects, setIsLoadingTrashProjects] = useState(false);
   const [loadingProgress, setLoadingProgress] = useState<LoadingProgress | null>(null);
   const [isInputFocused, setIsInputFocused] = useState(false);
@@ -274,7 +278,19 @@ export function useProjectsState({
   const [externalMessageUpdate, setExternalMessageUpdate] = useState(0);
   const [pendingAutoIntake, setPendingAutoIntake] = useState<PendingAutoIntake | null>(null);
   const [importedProjectAnalysisPrompt, setImportedProjectAnalysisPrompt] = useState<ImportedProjectAnalysisPrompt | null>(null);
-  const [newSessionMode, setNewSessionMode] = useState<SessionMode>(() => readStoredNewSessionMode());
+  const [newSessionMode, setNewSessionModeState] = useState<SessionMode>(() => readStoredNewSessionMode());
+  const newSessionModeRef = useRef(newSessionMode);
+  const applyNewSessionModeEvent = useCallback((event: NewSessionModeEvent) => {
+    const next = nextNewSessionMode(newSessionModeRef.current, event);
+    newSessionModeRef.current = next;
+    persistNewSessionMode(next);
+    setNewSessionModeState(next);
+  }, []);
+  // Explicit choice from the composer's mode toggle.
+  const setNewSessionMode = useCallback(
+    (mode: SessionMode) => applyNewSessionModeEvent({ type: 'choose', mode }),
+    [applyNewSessionModeEvent],
+  );
 
   const loadingProgressTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const projectsUpdateDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -284,7 +300,10 @@ export function useProjectsState({
     try {
       setIsLoadingProjects(true);
       const projectsResponse = await api.projects();
+      if (!projectsResponse.ok) throw new Error(`Projects request failed: ${projectsResponse.status}`);
       const projectData = (await projectsResponse.json()) as Project[];
+      if (!Array.isArray(projectData)) throw new Error('Invalid projects response');
+      setProjectsError(false);
 
       setProjects((prevProjects) => {
         if (prevProjects.length === 0) {
@@ -296,6 +315,7 @@ export function useProjectsState({
           : prevProjects;
       });
     } catch (error) {
+      setProjectsError(true);
       console.error('Error fetching projects:', error);
     } finally {
       setIsLoadingProjects(false);
@@ -442,6 +462,7 @@ export function useProjectsState({
           geminiSessions: updateSessionList(project.geminiSessions, 'gemini'),
           openrouterSessions: updateSessionList(project.openrouterSessions, 'openrouter'),
           localSessions: updateSessionList(project.localSessions, 'local'),
+          nanoSessions: updateSessionList(project.nanoSessions, 'nano'),
         };
 
         if (createdProjectName && project.name === createdProjectName && createdProvider) {
@@ -451,13 +472,18 @@ export function useProjectsState({
             : createdProvider === 'gemini' ? 'geminiSessions'
             : createdProvider === 'openrouter' ? 'openrouterSessions'
             : createdProvider === 'local' ? 'localSessions'
+            : createdProvider === 'nano' ? 'nanoSessions'
             : null;
 
           if (sessionArrayKey) {
             const arr = (nextProject[sessionArrayKey] as ProjectSession[] | undefined) || [];
             const alreadyExists = arr.some((s) => s.id === latestMessage.sessionId);
             if (!alreadyExists) {
-              const fallbackName = createdProvider === 'local' ? 'Local GPU Session' : 'New Session';
+              const fallbackName = createdProvider === 'local'
+                ? 'Local GPU Session'
+                : createdProvider === 'nano'
+                  ? 'Nano Claude Code Session'
+                  : 'New Session';
               const newSession: ProjectSession = {
                 id: latestMessage.sessionId as string,
                 name: createdDisplayName || fallbackName,
@@ -545,7 +571,7 @@ export function useProjectsState({
 
       const hasActiveSession =
         (selectedSession && activeSessions.has(selectedSession.id)) ||
-        (activeSessions.size > 0 && Array.from(activeSessions).some((id) => id.startsWith('new-session-')));
+        (activeSessions.size > 0 && Array.from(activeSessions).some((id) => isTemporarySessionId(id)));
 
       const updatedProjects = projectsMessage.projects;
 
@@ -585,7 +611,9 @@ export function useProjectsState({
         (session) => session.id === selectedSession.id,
       );
 
-      if (!updatedSelectedSession) {
+      // A session that just ran may not be indexed yet (new Codex threads);
+      // clearing the selection then would blank the chat mid-conversation.
+      if (!updatedSelectedSession && !isRecentlyActiveSession(sessionActivityRef.current, selectedSession.id, Date.now())) {
         setSelectedSession(null);
       }
     }, 250);
@@ -609,10 +637,13 @@ export function useProjectsState({
     targetSessionId: string,
     targetProvider?: ProjectSession['__provider'],
     targetProjectName?: string,
+    options?: { source?: SessionNavigationSource },
   ) => {
     if (!targetSessionId) {
       return;
     }
+
+    setSessionNavigationSource(resolveSessionNavigationSource(options?.source));
 
     const shouldSwitchTab = !selectedSession || selectedSession.id !== targetSessionId;
     let matchedProject: Project | null = null;
@@ -664,6 +695,13 @@ export function useProjectsState({
         matchedSession = { ...localSession, __provider: 'local' };
         break;
       }
+
+      const nanoSession = project.nanoSessions?.find((session) => session.id === targetSessionId);
+      if (nanoSession) {
+        matchedProject = project;
+        matchedSession = { ...nanoSession, __provider: 'nano' };
+        break;
+      }
     }
 
     const providerHint = targetProvider ?? matchedSession?.__provider;
@@ -680,7 +718,7 @@ export function useProjectsState({
       setSelectedSession(sessionToSelect);
     }
 
-    if (shouldSwitchTab) {
+    if (shouldSwitchTab || options?.source !== 'system') {
       setActiveTab('chat');
     }
 
@@ -700,29 +738,22 @@ export function useProjectsState({
   const handleProjectSelect = useCallback(
     (project: Project) => {
       setSelectedProject(project);
-      setSelectedSession(null);
-      setActiveTab((currentTab) =>
-        currentTab === 'dashboard' || currentTab === 'trash' || currentTab === 'news' || currentTab === 'skills' || currentTab === 'compute'
-          ? 'chat'
-          : currentTab,
-      );
+      if (selectedProject?.name !== project.name) setSelectedSession(null);
+      setActiveTab('overview');
       navigate('/');
 
       if (isMobile) {
         setSidebarOpen(false);
       }
     },
-    [isMobile, navigate],
+    [isMobile, navigate, selectedProject?.name],
   );
 
   const handleSessionSelect = useCallback(
     (session: ProjectSession) => {
       setSelectedSession(session);
 
-      if (session.mode) {
-        persistNewSessionMode(session.mode);
-        setNewSessionMode(session.mode);
-      }
+      applyNewSessionModeEvent({ type: 'open-session', mode: session.mode });
 
       if (activeTab !== 'git' && activeTab !== 'preview') {
         setActiveTab('chat');
@@ -744,23 +775,26 @@ export function useProjectsState({
 
       navigate(`/session/${session.id}`);
     },
-    [activeTab, isMobile, navigate, selectedProject?.name],
+    [activeTab, applyNewSessionModeEvent, isMobile, navigate, selectedProject?.name],
   );
 
+  // A new session always starts in research mode, whatever session was open
+  // before. Workspace Q&A has its own entry points (handleStartWorkspaceQa and
+  // the composer's mode toggle).
   const handleNewSession = useCallback(
-    (project: Project, mode: SessionMode = 'research') => {
+    (project: Project) => {
+      setSessionNavigationSource('user');
       setSelectedProject(project);
       setSelectedSession(null);
       setActiveTab('chat');
-      persistNewSessionMode(mode);
-      setNewSessionMode(mode);
+      applyNewSessionModeEvent({ type: 'new-session' });
       navigate('/');
 
       if (isMobile) {
         setSidebarOpen(false);
       }
     },
-    [isMobile, navigate],
+    [applyNewSessionModeEvent, isMobile, navigate],
   );
 
   const handleStartWorkspaceQa = useCallback(
@@ -768,8 +802,7 @@ export function useProjectsState({
       setSelectedProject(project);
       setSelectedSession(null);
       setActiveTab('chat');
-      persistNewSessionMode('workspace_qa');
-      setNewSessionMode('workspace_qa');
+      applyNewSessionModeEvent({ type: 'start-workspace-qa' });
       queueWorkspaceQaDraft(project.name, prompt);
       navigate('/');
 
@@ -777,7 +810,7 @@ export function useProjectsState({
         setSidebarOpen(false);
       }
     },
-    [isMobile, navigate],
+    [applyNewSessionModeEvent, isMobile, navigate],
   );
 
   const handleChatFromReference = useCallback(
@@ -785,8 +818,7 @@ export function useProjectsState({
       setSelectedProject(project);
       setSelectedSession(null);
       setActiveTab('chat');
-      persistNewSessionMode('research');
-      setNewSessionMode('research');
+      applyNewSessionModeEvent({ type: 'chat-from-reference' });
       queueReferenceChatDraft(project.name, {
         text: formatReferenceChatPrompt(ref),
         referenceId: ref.id,
@@ -798,28 +830,29 @@ export function useProjectsState({
         setSidebarOpen(false);
       }
     },
-    [isMobile, navigate],
+    [applyNewSessionModeEvent, isMobile, navigate],
   );
 
   const handleProjectCreatedWithIntake = useCallback(
     (project: Project, options?: ProjectCreationOptions) => {
       setSelectedProject(project);
       setSelectedSession(null);
-      setActiveTab('chat');
+      // A fresh project starts in research mode so auto-intake and the
+      // "Start a project" quick actions are available.
+      applyNewSessionModeEvent({ type: 'project-created' });
+      setActiveTab(options?.autoIntake || options?.importedProjectAnalysisPrompt ? 'chat' : 'overview');
       setPendingAutoIntake(options?.autoIntake ?? null);
       setImportedProjectAnalysisPrompt(options?.importedProjectAnalysisPrompt ?? null);
       navigate('/');
       if (isMobile) setSidebarOpen(false);
     },
-    [isMobile, navigate],
+    [applyNewSessionModeEvent, isMobile, navigate],
   );
 
   const clearPendingAutoIntake = useCallback(() => setPendingAutoIntake(null), []);
   const clearImportedProjectAnalysisPrompt = useCallback(() => setImportedProjectAnalysisPrompt(null), []);
 
   const handleOpenDashboard = useCallback(() => {
-    setSelectedProject(null);
-    setSelectedSession(null);
     setActiveTab('dashboard');
     navigate('/');
 
@@ -829,8 +862,6 @@ export function useProjectsState({
   }, [isMobile, navigate]);
 
   const handleOpenTrash = useCallback(() => {
-    setSelectedProject(null);
-    setSelectedSession(null);
     setActiveTab('trash');
     void fetchTrashProjects();
     navigate('/');
@@ -841,8 +872,6 @@ export function useProjectsState({
   }, [fetchTrashProjects, isMobile, navigate]);
 
   const handleOpenSkills = useCallback(() => {
-    setSelectedProject(null);
-    setSelectedSession(null);
     setActiveTab('skills');
     navigate('/');
 
@@ -851,20 +880,7 @@ export function useProjectsState({
     }
   }, [isMobile, navigate]);
 
-  const handleOpenAutoResearch = useCallback(() => {
-    setSelectedProject(null);
-    setSelectedSession(null);
-    setActiveTab('autoresearch');
-    navigate('/');
-
-    if (isMobile) {
-      setSidebarOpen(false);
-    }
-  }, [isMobile, navigate]);
-
   const handleOpenNews = useCallback(() => {
-    setSelectedProject(null);
-    setSelectedSession(null);
     setActiveTab('news');
     navigate('/');
 
@@ -873,9 +889,16 @@ export function useProjectsState({
     }
   }, [isMobile, navigate]);
 
+  const handleOpenAutoResearch = useCallback(() => {
+    setActiveTab('autoresearch');
+    navigate('/');
+
+    if (isMobile) {
+      setSidebarOpen(false);
+    }
+  }, [isMobile, navigate]);
+
   const handleOpenCompute = useCallback(() => {
-    setSelectedProject(null);
-    setSelectedSession(null);
     setActiveTab('compute');
     navigate('/');
 
@@ -903,6 +926,7 @@ export function useProjectsState({
           geminiSessions: filterOut(project.geminiSessions),
           openrouterSessions: filterOut(project.openrouterSessions),
           localSessions: filterOut(project.localSessions),
+          nanoSessions: filterOut(project.nanoSessions),
           sessionMeta: {
             ...project.sessionMeta,
             total: Math.max(0, (project.sessionMeta?.total as number | undefined ?? 0) - 1),
@@ -1000,21 +1024,20 @@ export function useProjectsState({
       onOpenDashboard: handleOpenDashboard,
       onOpenTrash: handleOpenTrash,
       onOpenSkills: handleOpenSkills,
-      onOpenAutoResearch: handleOpenAutoResearch,
       onOpenNews: handleOpenNews,
+      onOpenAutoResearch: handleOpenAutoResearch,
       onOpenCompute: handleOpenCompute,
       onImportedProjectCreated: handleProjectCreatedWithIntake,
       importedProjectAnalysisPrompt,
       onDismissImportedProjectAnalysisPrompt: clearImportedProjectAnalysisPrompt,
-      newSessionMode,
     }),
     [
       activeTab,
       clearImportedProjectAnalysisPrompt,
       handleNewSession,
-      handleOpenCompute,
       handleOpenDashboard,
       handleOpenAutoResearch,
+      handleOpenCompute,
       handleOpenNews,
       handleOpenSkills,
       handleOpenTrash,
@@ -1029,7 +1052,6 @@ export function useProjectsState({
       isLoadingTrashProjects,
       isMobile,
       loadingProgress,
-      newSessionMode,
       projects,
       selectedProject,
       selectedSession,
@@ -1046,6 +1068,7 @@ export function useProjectsState({
     activeTab,
     sidebarOpen,
     isLoadingProjects,
+    projectsError,
     isLoadingTrashProjects,
     loadingProgress,
     isInputFocused,
@@ -1054,6 +1077,8 @@ export function useProjectsState({
     externalMessageUpdate,
     importedProjectAnalysisPrompt,
     newSessionMode,
+    sessionNavigationSource,
+    resetSessionNavigationSource: () => setSessionNavigationSource('user'),
     setNewSessionMode,
     setActiveTab,
     setSidebarOpen,
@@ -1069,8 +1094,8 @@ export function useProjectsState({
     handleOpenDashboard,
     handleOpenTrash,
     handleOpenSkills,
-    handleOpenAutoResearch,
     handleOpenNews,
+    handleOpenAutoResearch,
     handleOpenCompute,
     handleNewSession,
     handleStartWorkspaceQa,

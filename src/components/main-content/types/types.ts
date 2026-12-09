@@ -6,6 +6,7 @@ import type {
   Project,
   ProjectSession,
   SessionMode,
+  SessionNavigationSource,
   SessionProvider,
   TrashProject,
 } from '../../../types/app';
@@ -70,6 +71,8 @@ export interface MainContentProps {
   onMenuClick: () => void;
   isLoading: boolean;
   isTrashLoading?: boolean;
+  projectsError?: boolean;
+  onRetryProjects?: () => void;
   onInputFocusChange: (focused: boolean) => void;
   onSessionActive: SessionLifecycleHandler;
   onSessionInactive: SessionLifecycleHandler;
@@ -81,6 +84,7 @@ export interface MainContentProps {
     targetSessionId: string,
     targetProvider?: SessionProvider,
     targetProjectName?: string,
+    options?: { source?: SessionNavigationSource },
   ) => void;
   onShowSettings: () => void;
   externalMessageUpdate: number;
@@ -93,6 +97,9 @@ export interface MainContentProps {
   onChatFromReference?: (project: Project, ref: Reference) => void;
   newSessionMode?: SessionMode;
   onNewSessionModeChange?: (mode: SessionMode) => void;
+  sessionNavigationSource: SessionNavigationSource;
+  onResetNavigationSource: () => void;
+  onNewSession?: (project: Project) => void;
 }
 
 export interface MainContentHeaderProps {

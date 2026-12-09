@@ -6,17 +6,18 @@ import 'katex/dist/katex.min.css'
 
 // Initialize i18n
 import './i18n/config.js'
+import { setupServiceWorker } from './utils/serviceWorkerSetup.js'
 
-// Clean up stale service workers on app load to prevent caching issues after builds
-if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.getRegistrations().then(registrations => {
-    registrations.forEach(registration => {
-      registration.unregister();
-    });
-  }).catch(err => {
-    console.warn('Failed to unregister service workers:', err);
-  });
-}
+// Register the offline service worker for web production builds only; see
+// utils/serviceWorkerSetup.js for why development and the desktop app run
+// without one.
+setupServiceWorker({
+  isProduction: import.meta.env.PROD,
+  isElectron: Boolean(window.isElectron),
+  serviceWorker: 'serviceWorker' in navigator ? navigator.serviceWorker : undefined,
+  cacheStorage: typeof caches !== 'undefined' ? caches : undefined,
+  onLoad: (callback) => window.addEventListener('load', callback, { once: true }),
+})
 
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>

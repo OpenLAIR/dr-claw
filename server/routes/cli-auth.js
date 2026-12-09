@@ -6,6 +6,7 @@ import os from 'os';
 import fetch from 'node-fetch';
 import { resolveCursorCliCommand } from '../utils/cursorCommand.js';
 import { resolveAvailableCliCommand } from '../utils/cliResolution.js';
+import { buildCodexCliEnv, getCodexCliCommand } from '../utils/codexCli.js';
 import {
   DEFAULT_OLLAMA_URL,
   detectGPUs,
@@ -24,6 +25,9 @@ const PROVIDER_INSTALLERS = {
     commands: {
       darwin: [
         { bin: 'brew', args: ['install', 'claude-code'], label: 'brew install claude-code' },
+      ],
+      linux: [
+        { bin: 'npm', args: ['install', '-g', '@anthropic-ai/claude-code@2.1.170'], label: 'npm install -g @anthropic-ai/claude-code@2.1.170' },
       ],
       win32: [
         { bin: 'winget', args: ['install', '--id', 'Anthropic.ClaudeCode', '-e'], label: 'winget install Anthropic.ClaudeCode' },
@@ -51,6 +55,9 @@ const PROVIDER_INSTALLERS = {
       darwin: [
         { bin: 'npm', args: ['install', '-g', '@openai/codex'], label: 'npm install -g @openai/codex' },
       ],
+      linux: [
+        { bin: 'npm', args: ['install', '-g', '@openai/codex'], label: 'npm install -g @openai/codex' },
+      ],
       win32: [
         { bin: 'npm.cmd', args: ['install', '-g', '@openai/codex'], label: 'npm install -g @openai/codex' },
       ],
@@ -62,10 +69,41 @@ const PROVIDER_INSTALLERS = {
     fallbackDownloadUrl: 'https://github.com/google-gemini/gemini-cli',
     commands: {
       darwin: [
-        { bin: 'npm', args: ['install', '-g', '@google/gemini-cli'], label: 'npm install -g @google/gemini-cli' },
+        { bin: 'npm', args: ['install', '-g', '@google/gemini-cli@0.46.0'], label: 'npm install -g @google/gemini-cli@0.46.0' },
+      ],
+      linux: [
+        { bin: 'npm', args: ['install', '-g', '@google/gemini-cli@0.46.0'], label: 'npm install -g @google/gemini-cli@0.46.0' },
       ],
       win32: [
-        { bin: 'npm.cmd', args: ['install', '-g', '@google/gemini-cli'], label: 'npm install -g @google/gemini-cli' },
+        { bin: 'npm.cmd', args: ['install', '-g', '@google/gemini-cli@0.46.0'], label: 'npm install -g @google/gemini-cli@0.46.0' },
+      ],
+    },
+  },
+  nano: {
+    displayName: 'Nano Claude Code',
+    docsUrl: 'https://github.com/OpenLAIR/nano-claude-code',
+    fallbackDownloadUrl: 'https://github.com/OpenLAIR/nano-claude-code',
+    commands: {
+      darwin: [
+        {
+          bin: 'pip3',
+          args: ['install', '-U', 'git+https://github.com/OpenLAIR/nano-claude-code.git'],
+          label: 'pip3 install from GitHub (recommended)',
+        },
+      ],
+      linux: [
+        {
+          bin: 'pip3',
+          args: ['install', '-U', 'git+https://github.com/OpenLAIR/nano-claude-code.git'],
+          label: 'pip3 install from GitHub (use a venv if your distro manages system Python)',
+        },
+      ],
+      win32: [
+        {
+          bin: 'pip',
+          args: ['install', '-U', 'git+https://github.com/OpenLAIR/nano-claude-code.git'],
+          label: 'pip install from GitHub',
+        },
       ],
     },
   },
@@ -88,6 +126,8 @@ function buildCliInstallHint(agent) {
       return 'Gemini CLI is not installed. Install it first, then retry login.';
     case 'openrouter':
       return 'Set OPENROUTER_API_KEY in your .env file. Get a key at https://openrouter.ai/keys';
+    case 'nano':
+      return 'nano-claude-code is not on PATH. Install from https://github.com/OpenLAIR/nano-claude-code or set NANO_CLAUDE_CODE_COMMAND to the executable.';
     default:
       return 'Required CLI is not installed. Install it first, then retry login.';
   }
@@ -217,6 +257,30 @@ router.get('/providers', async (_req, res) => {
   }
 });
 
+async function checkNanoCliForInstall() {
+  const resolvedCliCommand = await resolveAvailableCliCommand({
+    envVarName: 'NANO_CLAUDE_CODE_COMMAND',
+    defaultCommands: ['nano-claude-code'],
+    args: ['--version'],
+    appendWindowsSuffixes: true,
+  });
+  if (!resolvedCliCommand) {
+    return {
+      authenticated: false,
+      email: null,
+      error: 'nano-claude-code CLI not found',
+      cliAvailable: false,
+      cliCommand: 'nano-claude-code',
+    };
+  }
+  return {
+    authenticated: true,
+    email: 'Nano Claude Code',
+    cliAvailable: true,
+    cliCommand: resolvedCliCommand,
+  };
+}
+
 router.post('/install/:provider', async (req, res) => {
   const provider = String(req.params.provider || '').toLowerCase();
   const definition = getInstallerDefinition(provider);
@@ -230,7 +294,7 @@ router.post('/install/:provider', async (req, res) => {
     return res.status(400).json({
       ok: false,
       provider,
-      error: `No automatic installer is configured for ${definition.displayName} on ${process.platform}`,
+      error: `No automatic installer is configured for ${definition.displayName} on ${process.platform}. See the official docs for manual Linux steps.`,
       docsUrl: definition.docsUrl,
       downloadUrl: definition.fallbackDownloadUrl,
     });
@@ -245,7 +309,9 @@ router.post('/install/:provider', async (req, res) => {
       ? checkCursorStatus
       : provider === 'codex'
         ? checkCodexCredentials
-        : checkGeminiCredentials;
+        : provider === 'nano'
+          ? checkNanoCliForInstall
+          : checkGeminiCredentials;
 
   const latestStatus = await checker();
 
@@ -371,6 +437,42 @@ router.get('/gemini/status', async (req, res) => {
   }
 });
 
+router.get('/nano/status', async (req, res) => {
+  try {
+    const resolvedCliCommand = await resolveAvailableCliCommand({
+      envVarName: 'NANO_CLAUDE_CODE_COMMAND',
+      defaultCommands: ['nano-claude-code'],
+      args: ['--version'],
+      appendWindowsSuffixes: true,
+    });
+
+    if (!resolvedCliCommand) {
+      return res.json(buildStatusPayload({
+        authenticated: false,
+        email: null,
+        error: 'nano-claude-code CLI not found',
+        cliAvailable: false,
+        cliCommand: 'nano-claude-code',
+        installHint: buildCliInstallHint('nano'),
+      }, 'nano'));
+    }
+
+    return res.json(buildStatusPayload({
+      authenticated: true,
+      email: 'Nano Claude Code',
+      cliAvailable: true,
+      cliCommand: resolvedCliCommand,
+    }, 'nano'));
+  } catch (error) {
+    console.error('Error checking Nano Claude Code status:', error);
+    res.status(500).json({
+      authenticated: false,
+      email: null,
+      error: error.message,
+    });
+  }
+});
+
 async function checkGeminiCredentials() {
   console.log('[DEBUG] Checking Gemini credentials...');
   let cliCommand = process.env.GEMINI_CLI_PATH || 'gemini';
@@ -414,9 +516,16 @@ async function checkGeminiCredentials() {
       };
     }
 
-    // Check for OAuth credentials file first (preferred — zero-config for Gemini CLI users)
-    let oauthEmail = null;
-    let hasOAuth = false;
+    if (process.env.GOOGLE_API_KEY) {
+      console.log('[DEBUG] Gemini: Found GOOGLE_API_KEY in environment');
+      return {
+        authenticated: true,
+        email: 'API Key (Env)',
+        cliAvailable: true,
+        cliCommand
+      };
+    }
+
     const oauthPath = path.join(os.homedir(), '.gemini', 'oauth_creds.json');
     console.log(`[DEBUG] Gemini: Checking for OAuth file at ${oauthPath}`);
     try {
@@ -424,22 +533,31 @@ async function checkGeminiCredentials() {
       const creds = JSON.parse(content);
 
       if (creds.refresh_token || creds.access_token) {
-        hasOAuth = true;
-        oauthEmail = creds.email || null;
+        let email = creds.email || 'OAuth (Config)';
 
-        // Try to extract email from id_token if available
-        if (!oauthEmail && creds.id_token) {
+        if (!creds.email && creds.id_token) {
           try {
             const parts = creds.id_token.split('.');
             if (parts.length >= 2) {
               const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
-              oauthEmail = payload.email || null;
+              email = payload.email || email;
             }
           } catch (jwtError) {
             console.warn('[DEBUG] Gemini: Failed to decode id_token', jwtError.message);
           }
         }
-        console.log(`[DEBUG] Gemini: OAuth available as ${oauthEmail || 'unknown'}`);
+
+        // Since 2026-06-18 the Gemini CLI no longer serves individual Google
+        // accounts: with only OAuth credentials every session exits with
+        // IneligibleTierError. Report that rather than a green tick.
+        console.log(`[DEBUG] Gemini: OAuth credentials for ${email}, but individual OAuth access is retired`);
+        return {
+          authenticated: false,
+          email: email,
+          error: 'Gemini CLI stopped serving individual Google accounts on 2026-06-18. Add a Gemini API key in Settings to keep using it, or switch to Antigravity CLI.',
+          cliAvailable: true,
+          cliCommand
+        };
       } else {
         console.log('[DEBUG] Gemini: OAuth file found but no tokens present');
       }
@@ -451,48 +569,6 @@ async function checkGeminiCredentials() {
       }
     }
 
-    const hasApiKey = Boolean(process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY);
-
-    // Determine active auth method and display
-    if (hasApiKey && hasOAuth) {
-      console.log('[DEBUG] Gemini: Both API Key and OAuth available — using API Key (Direct API)');
-      return {
-        authenticated: true,
-        email: oauthEmail || 'Google Account',
-        method: 'api-key',
-        methodLabel: 'Direct API (API Key + OAuth)',
-        hasOAuth: true,
-        hasApiKey: true,
-        cliAvailable: true,
-        cliCommand
-      };
-    } else if (hasApiKey) {
-      console.log('[DEBUG] Gemini: Authenticated via API Key');
-      return {
-        authenticated: true,
-        email: 'Direct API (API Key)',
-        method: 'api-key',
-        methodLabel: 'Direct API',
-        hasOAuth: false,
-        hasApiKey: true,
-        cliAvailable: true,
-        cliCommand
-      };
-    } else if (hasOAuth) {
-      console.log(`[DEBUG] Gemini: Authenticated via OAuth as ${oauthEmail}`);
-      return {
-        authenticated: true,
-        email: oauthEmail || 'Google OAuth',
-        method: 'oauth',
-        methodLabel: 'OAuth (Code Assist)',
-        hasOAuth: true,
-        hasApiKey: false,
-        cliAvailable: true,
-        cliCommand
-      };
-    }
-
-    // Fallback to legacy config file check
     const configPath = path.join(os.homedir(), '.gemini', 'config.json');
     console.log(`[DEBUG] Gemini: Checking for legacy config at ${configPath}`);
     try {
@@ -769,7 +845,8 @@ function checkCursorStatus() {
 // 2. OPENAI_API_KEY from server environment variable
 // 3. OPENAI_API_KEY from ~/.codex/auth.json
 async function checkCodexCredentials() {
-  let cliCommand = process.env.CODEX_CLI_PATH || 'codex';
+  const codexCliEnv = buildCodexCliEnv(process.env);
+  let cliCommand = getCodexCliCommand(process.env);
   try {
     if (isCliMockedMissing('codex')) {
       return {
@@ -785,7 +862,8 @@ async function checkCodexCredentials() {
     const resolvedCliCommand = await resolveAvailableCliCommand({
       envVarName: 'CODEX_CLI_PATH',
       defaultCommands: ['codex'],
-      appendWindowsSuffixes: true
+      appendWindowsSuffixes: true,
+      env: codexCliEnv
     });
     cliCommand = resolvedCliCommand || cliCommand;
 
@@ -1055,13 +1133,10 @@ router.post('/claude/verify-custom-api', async (req, res) => {
         envContent = await fs.readFile(envPath, 'utf8');
       } catch (e) {}
 
-      const lines = envContent ? envContent.split(/\r?\n/) : [];
-      const nextLines = lines.filter((line) => !line.startsWith('ANTHROPIC_BASE_URL=') && !line.startsWith('ANTHROPIC_AUTH_TOKEN='));
-      nextLines.push(`ANTHROPIC_BASE_URL=${baseUrl || 'https://api.anthropic.com'}`);
-      nextLines.push(`ANTHROPIC_AUTH_TOKEN=${token}`);
-      await fs.writeFile(envPath, `${nextLines.filter(Boolean).join('\n')}\n`, 'utf8');
-
-      return res.json({ success: true });
+      // Persist the verified custom API config. The Claude Code SDK expects
+      // ANTHROPIC_API_KEY (sent as x-api-key); ANTHROPIC_AUTH_TOKEN is the legacy var
+      // that load-env.js migrates away, so we write API_KEY and drop AUTH_TOKEN here.
+      // We also update process.env so the change takes effect without a restart.
       const keysToUpdate = {
         'ANTHROPIC_BASE_URL': baseUrl || 'https://api.anthropic.com',
         'ANTHROPIC_API_KEY': token,
@@ -1104,8 +1179,6 @@ router.post('/claude/verify-custom-api', async (req, res) => {
       const err = await response.text();
       return res.status(response.status).json({ error: `Verification failed: ${err}` });
     }
-
-    return res.status(400).json({ error: 'Failed to verify custom API token' });
   } catch (error) {
     return res.status(500).json({ error: error.message });
   }
@@ -1135,7 +1208,7 @@ router.get('/local/status', async (req, res) => {
 
       return res.json(buildStatusPayload({
         authenticated: true,
-        email: `Ollama · ${status.models.length} model${status.models.length !== 1 ? 's' : ''}${hasGpu ? ' · GPU detected' : ''}`,
+        email: `${status.provider === 'ollama' ? 'Ollama' : 'OpenAI-compatible'} · ${status.models.length} model${status.models.length !== 1 ? 's' : ''}${hasGpu ? ' · GPU detected' : ''}`,
         cliAvailable: true,
         cliCommand: null,
       }, 'local'));
@@ -1147,10 +1220,19 @@ router.get('/local/status', async (req, res) => {
       error: status.error,
       cliAvailable: true,
       cliCommand: null,
-      installHint: 'Install Ollama from https://ollama.com and run: ollama serve',
+      installHint: 'Start Ollama, vLLM, or SGLang and configure its loopback server URL in Settings → Local GPU',
     }, 'local'));
   } catch (error) {
     res.status(500).json({ error: error.message });
+  }
+});
+
+// Non-secret defaults for a fresh browser; API keys remain server-side.
+router.get('/local/config', (req, res) => {
+  try {
+    return res.json({ serverUrl: normalizeLocalOllamaBaseUrl(process.env.LOCAL_GPU_SERVER_URL || DEFAULT_OLLAMA_URL) });
+  } catch (error) {
+    return res.status(400).json({ error: error.message });
   }
 });
 
@@ -1166,7 +1248,7 @@ router.get('/local/models', async (req, res) => {
     }
     const status = await checkOllamaStatus(serverUrl);
     if (!status.running) {
-      return res.status(503).json({ error: 'Ollama is not running', models: [] });
+      return res.status(503).json({ error: status.error || 'Local model server is not running', models: [] });
     }
 
     const gpus = await detectGPUs().catch(() => ({ gpus: [] }));
@@ -1180,6 +1262,7 @@ router.get('/local/models', async (req, res) => {
 
     return res.json({
       models: status.models,
+      provider: status.provider,
       hasGpu,
       maxVramMb,
       gpuCount: gpus.gpus.length,
@@ -1238,14 +1321,16 @@ router.post('/local/save-config', async (req, res) => {
       process.env.LOCAL_GPU_SERVER_URL = normalizedUrl;
     }
 
-    return res.json({ success: true, message: 'Local GPU configuration saved.' });
+    return res.json({ success: true, serverUrl: process.env.LOCAL_GPU_SERVER_URL || DEFAULT_OLLAMA_URL, message: 'Local GPU configuration saved.' });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
 export {
+  checkClaudeCredentials,
   checkCodexCredentials,
+  checkGeminiCredentials,
 };
 
 export default router;

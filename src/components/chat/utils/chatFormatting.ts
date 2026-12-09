@@ -1,3 +1,5 @@
+import { normalizeLatexDelimiters } from '../../../utils/latexNormalizer';
+
 export function decodeHtmlEntities(text: string) {
   if (!text) return text;
   return text
@@ -8,38 +10,11 @@ export function decodeHtmlEntities(text: string) {
     .replace(/&amp;/g, '&');
 }
 
-export function normalizeInlineCodeFences(text: string) {
-  if (!text || typeof text !== 'string') return text;
-  try {
-    return text.replace(/```\s*([^\n\r]+?)\s*```/g, '`$1`');
-  } catch {
-    return text;
-  }
-}
-
 export function unescapeWithMathProtection(text: string) {
-  if (!text || typeof text !== 'string') return text;
-
-  const mathBlocks: string[] = [];
-  const placeholderPrefix = '__MATH_BLOCK_';
-  const placeholderSuffix = '__';
-
-  let processedText = text.replace(/\$\$([\s\S]*?)\$\$|\$([^\$\n]+?)\$/g, (match) => {
-    const index = mathBlocks.length;
-    mathBlocks.push(match);
-    return `${placeholderPrefix}${index}${placeholderSuffix}`;
-  });
-
-  processedText = processedText.replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\r/g, '\r');
-
-  processedText = processedText.replace(
-    new RegExp(`${placeholderPrefix}(\\d+)${placeholderSuffix}`, 'g'),
-    (match, index) => {
-      return mathBlocks[parseInt(index, 10)];
-    },
+  if (!text || typeof text !== 'string' || !text.includes('\\')) return text;
+  return normalizeLatexDelimiters(text, (prose) =>
+    prose.replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\r/g, '\r'),
   );
-
-  return processedText;
 }
 
 export function escapeRegExp(value: string) {
@@ -203,6 +178,9 @@ export function getProviderDisplayName(provider: string): string {
         .replace(/\b\w/g, (c) => c.toUpperCase());
     }
     return 'Local GPU';
+  }
+  if (provider === 'nano') {
+    return 'Nano Claude Code';
   }
   return 'Claude';
 }

@@ -1,32 +1,38 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import QuickSettingsPanel from '../../QuickSettingsPanel';
+import MessageQueueView from './subcomponents/MessageQueueView';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ChatTaskProgressPill from './subcomponents/ChatTaskProgressPill';
 import { useTasksSettings } from '../../../contexts/TasksSettingsContext';
 import { useTaskMaster } from '../../../contexts/TaskMasterContext';
 import { useTranslation } from 'react-i18next';
 import ChatMessagesPane from './subcomponents/ChatMessagesPane';
 import ChatComposer from './subcomponents/ChatComposer';
+import BtwOverlay from './subcomponents/BtwOverlay';
 import ChatContextSidebar from './subcomponents/ChatContextSidebar';
-import ChatContextFilePreview, { type PreviewFileTarget } from './subcomponents/ChatContextFilePreview';
 import GuidedPromptStarter from './subcomponents/GuidedPromptStarter';
 import { RESUMING_STATUS_TEXT } from '../types/types';
 import type { ChatInterfaceProps } from '../types/types';
 import type { ProviderAvailability } from '../types/types';
+import type { ChatMessage } from '../types/types';
 import { useChatProviderState } from '../hooks/useChatProviderState';
 import { useChatSessionState } from '../hooks/useChatSessionState';
 import { useChatRealtimeHandlers } from '../hooks/useChatRealtimeHandlers';
 import { useChatComposerState } from '../hooks/useChatComposerState';
+import { useHarnessModels } from '../hooks/useHarnessModels';
 import type { Provider } from '../types/types';
 import { authenticatedFetch } from '../../../utils/api';
 import { readCliAvailability, writeCliAvailability } from '../../../utils/cliAvailability';
 import { Button } from '../../ui/button';
 import type { PendingAutoIntake } from '../../../types/app';
-import { CLAUDE_MODELS, CURSOR_MODELS, CODEX_MODELS, GEMINI_MODELS, OPENROUTER_MODELS } from '../../../../shared/modelConstants';
+import type { EditingFile, DiffInfo } from '../../main-content/types/types';
+import { CLAUDE_MODELS, CURSOR_MODELS, CODEX_MODELS, GEMINI_MODELS, LOCAL_MODELS, NANO_CLAUDE_CODE_MODELS, OPENROUTER_MODELS } from '../../../../shared/modelConstants';
 import { getProviderDisplayName } from '../utils/chatFormatting';
+import { buildEditableMessageDraft, buildReplayMessageDraft, getChatMessageId, getMessageReplayContent } from '../utils/chatMessages';
 import { normalizePath, toRelativePath, isSafePath, fileNameFromPath } from '../../../utils/pathUtils';
 import { useDeviceSettings } from '../../../hooks/useDeviceSettings';
-import { X } from 'lucide-react';
+import LazyLoadBoundary from '../../LazyLoadBoundary';
+import lazyWithRetry from '../../../utils/lazyWithRetry';
 
+const CodeEditor = lazyWithRetry(() => import('../../CodeEditor'));
 
 const DEFAULT_PROVIDER_AVAILABILITY: Record<Provider, ProviderAvailability> = {
   claude: { cliAvailable: true, cliCommand: 'claude', installHint: null },
@@ -35,6 +41,7 @@ const DEFAULT_PROVIDER_AVAILABILITY: Record<Provider, ProviderAvailability> = {
   gemini: { cliAvailable: true, cliCommand: 'gemini', installHint: null },
   openrouter: { cliAvailable: true, cliCommand: 'openrouter', installHint: null },
   local: { cliAvailable: true, cliCommand: null, installHint: null },
+  nano: { cliAvailable: true, cliCommand: 'nano-claude-code', installHint: null },
 };
 
 const INTAKE_GREETING = `Hello! I'm your Dr. Claw research assistant, here to help you set up your research pipeline.\n\nTo get started, could you tell me about your research field or topic?`;
@@ -66,6 +73,8 @@ const getProviderModelConfig = (provider: Provider) => {
   if (provider === 'codex') return CODEX_MODELS;
   if (provider === 'gemini') return GEMINI_MODELS;
   if (provider === 'openrouter') return OPENROUTER_MODELS;
+  if (provider === 'local') return LOCAL_MODELS;
+  if (provider === 'nano') return NANO_CLAUDE_CODE_MODELS;
   return CURSOR_MODELS;
 };
 
@@ -77,12 +86,13 @@ type PendingViewSession = {
 type SidebarTab = 'context' | 'research' | 'files' | 'shell' | 'git';
 
 function ChatInterface({
+  researchTaskDraft,
+  onConsumeResearchTaskDraft,
   selectedProject,
   selectedSession,
   ws,
   sendMessage,
   latestMessage,
-  onFileOpen,
   onInputFocusChange,
   onSessionActive,
   onSessionInactive,
@@ -110,29 +120,28 @@ function ChatInterface({
   const { refreshTasks } = useTaskMaster();
   const { t } = useTranslation('chat');
   const { isMobile } = useDeviceSettings({ trackPWA: false });
+  const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
+  const mobileToolsTrigger = useRef<HTMLButtonElement>(null);
   const [isShellEditPromptOpen, setIsShellEditPromptOpen] = useState(false);
-  const [previewFile, setPreviewFile] = useState<PreviewFileTarget | null>(null);
+  const [editingFile, setEditingFile] = useState<EditingFile | null>(null);
 
-  const handleFilePreview = useCallback((filePath: string) => {
+  const handleFileOpen = useCallback((filePath: string, diffInfo?: unknown) => {
     const root = selectedProject?.fullPath || selectedProject?.path || '';
     const relative = toRelativePath(filePath, root);
     if (!relative || !isSafePath(relative)) return;
     const name = fileNameFromPath(normalizePath(filePath));
-    setPreviewFile({
+    setMobileToolsOpen(false);
+    setEditingFile({
       name,
-      relativePath: relative,
-      absolutePath: normalizePath(filePath),
+      path: relative,
+      projectName: selectedProject?.name,
+      diffInfo: (diffInfo ?? null) as DiffInfo | null,
     });
   }, [selectedProject]);
 
-  const handleClosePreview = useCallback(() => {
-    setPreviewFile(null);
+  const handleCloseEditor = useCallback(() => {
+    setEditingFile(null);
   }, []);
-
-  const handleOpenPreviewInEditor = useCallback((filePath: string) => {
-    setPreviewFile(null);
-    onFileOpen?.(filePath);
-  }, [onFileOpen]);
 
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>(() => {
     if (typeof window === 'undefined') return 'context';
@@ -142,7 +151,7 @@ function ChatInterface({
   });
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(() => {
     if (typeof window === 'undefined') return false;
-    return window.localStorage.getItem('chat-session-context-collapsed') === '1';
+    return window.localStorage.getItem('chat-session-context-collapsed') !== '0';
   });
 
   useEffect(() => {
@@ -178,6 +187,8 @@ function ChatInterface({
     setOpenrouterModel,
     localModel,
     setLocalModel,
+    nanoModel,
+    setNanoModel,
     permissionMode,
     pendingPermissionRequests,
     setPendingPermissionRequests,
@@ -237,7 +248,22 @@ function ChatInterface({
     pendingViewSessionRef,
   });
 
+  const chatMessagesForBtwRef = useRef(chatMessages);
+  chatMessagesForBtwRef.current = chatMessages;
+  const getChatMessagesForBtw = useCallback(() => chatMessagesForBtwRef.current, []);
+
+  // Owned here rather than in ChatComposer so the composer state hook can
+  // normalise the saved Codex reasoning effort against the same live list the
+  // picker renders.
+  const harnessModels = useHarnessModels(provider);
+  const codexReasoningEfforts = provider === 'codex'
+    ? harnessModels.options?.find((option) => option.value === codexModel)?.reasoningEfforts ?? null
+    : null;
+
   const {
+    isPreparing,
+    isQueueRestoring,
+    messageQueue,
     input,
     setInput,
     attachedPrompt,
@@ -291,6 +317,10 @@ function ChatInterface({
     setIntakeGreeting,
     setPendingStageTagKeys,
     submitProgrammaticInput,
+    btwOverlay,
+    closeBtwOverlay,
+    submitProgrammaticMessage,
+    loadMessageIntoComposer,
   } = useChatComposerState({
     selectedProject,
     selectedSession,
@@ -301,9 +331,11 @@ function ChatInterface({
     cursorModel,
     claudeModel,
     codexModel,
+    codexReasoningEfforts,
     geminiModel,
     openrouterModel,
     localModel,
+    nanoModel,
     isLoading,
     canAbortSession,
     tokenBudget,
@@ -311,7 +343,7 @@ function ChatInterface({
     sendByCtrlEnter,
     onSessionActive,
     onInputFocusChange,
-    onFileOpen,
+    onFileOpen: handleFileOpen,
     onShowSettings,
     pendingViewSessionRef,
     scrollToBottom,
@@ -323,9 +355,12 @@ function ChatInterface({
     setIsUserScrolledUp,
     setPendingPermissionRequests,
     newSessionMode,
+    getChatMessagesForBtw,
   });
 
   useChatRealtimeHandlers({
+    onTurnFinished: messageQueue.complete,
+    onQueueSessionBound: messageQueue.bindSession,
     latestMessage,
     provider,
     selectedProject,
@@ -351,18 +386,56 @@ function ChatInterface({
     onNavigateToSession,
   });
 
-  const chatMessagesRef = useRef(chatMessages);
-  chatMessagesRef.current = chatMessages;
-
   const handleRetry = useCallback(() => {
-    const msgs = chatMessagesRef.current;
-    let lastUserMessage: (typeof msgs)[number] | undefined;
+    const msgs = chatMessagesForBtwRef.current;
+    let lastUserMessage: ChatMessage | undefined;
     for (let i = msgs.length - 1; i >= 0; i--) {
       if (msgs[i].type === 'user') { lastUserMessage = msgs[i]; break; }
     }
-    if (!lastUserMessage?.content) return;
-    submitProgrammaticInput(lastUserMessage.content);
-  }, [submitProgrammaticInput]);
+    if (!lastUserMessage) return;
+    const replayDraft = buildReplayMessageDraft(lastUserMessage);
+    if (!replayDraft) return;
+    submitProgrammaticMessage(replayDraft);
+  }, [submitProgrammaticMessage]);
+
+  const handleCopyMessage = useCallback(async (message: ChatMessage) => {
+    const text = getMessageReplayContent(message).trim();
+    if (!text || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      return false;
+    }
+
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (error) {
+      console.error('Failed to copy message text:', error);
+      return false;
+    }
+  }, []);
+
+  const handleResendMessage = useCallback((message: ChatMessage) => {
+    const replayDraft = buildReplayMessageDraft(message);
+    if (!replayDraft) {
+      return;
+    }
+
+    submitProgrammaticMessage(replayDraft);
+  }, [submitProgrammaticMessage]);
+
+  const handleEditMessage = useCallback((message: ChatMessage) => {
+    const editableDraft = buildEditableMessageDraft(message);
+    if (!editableDraft) {
+      return;
+    }
+
+    const didLoad = loadMessageIntoComposer({
+      ...editableDraft,
+      editingMessageId: getChatMessageId(message),
+    });
+    if (didLoad) {
+      scrollToBottomAndReset();
+    }
+  }, [loadMessageIntoComposer, scrollToBottomAndReset]);
 
   const autoIntakeTriggeredRef = useRef(false);
   const lastAutoIntakeTriggerIdRef = useRef<string | null>(null);
@@ -398,6 +471,7 @@ function ChatInterface({
       gemini: cached.gemini ?? DEFAULT_PROVIDER_AVAILABILITY.gemini,
       openrouter: cached.openrouter ?? DEFAULT_PROVIDER_AVAILABILITY.openrouter,
       local: cached.local ?? DEFAULT_PROVIDER_AVAILABILITY.local,
+      nano: cached.nano ?? DEFAULT_PROVIDER_AVAILABILITY.nano,
     };
   });
 
@@ -407,17 +481,24 @@ function ChatInterface({
     if (importedProjectAnalysisProvider === 'gemini') return geminiModel;
     if (importedProjectAnalysisProvider === 'openrouter') return openrouterModel;
     if (importedProjectAnalysisProvider === 'local') return localModel;
+    if (importedProjectAnalysisProvider === 'nano') return nanoModel;
     return cursorModel;
-  }, [claudeModel, codexModel, cursorModel, geminiModel, openrouterModel, localModel, importedProjectAnalysisProvider]);
+  }, [claudeModel, codexModel, cursorModel, geminiModel, openrouterModel, localModel, nanoModel, importedProjectAnalysisProvider]);
 
   const handleStartTaskInChat = useCallback((prompt?: string, task?: { stage?: string } | null) => {
     const nextPrompt = prompt && prompt.trim()
       ? prompt
       : t('tasks.nextTaskPrompt', { defaultValue: 'Start the next task' });
-    setInput(nextPrompt);
+    if (!loadMessageIntoComposer({ content: nextPrompt })) return;
     const stage = String(task?.stage || '').trim().toLowerCase();
     setPendingStageTagKeys(stage ? [stage] : []);
-  }, [setInput, setPendingStageTagKeys, t]);
+  }, [loadMessageIntoComposer, setPendingStageTagKeys, t]);
+
+  useEffect(() => {
+    if (!researchTaskDraft || researchTaskDraft.projectName !== selectedProject?.name || selectedSession || isLoading) return;
+    handleStartTaskInChat(researchTaskDraft.prompt, researchTaskDraft);
+    onConsumeResearchTaskDraft?.();
+  }, [researchTaskDraft, selectedProject?.name, selectedSession, isLoading, handleStartTaskInChat, onConsumeResearchTaskDraft]);
 
   useEffect(() => {
     let cancelled = false;
@@ -429,6 +510,7 @@ function ChatInterface({
         { provider: 'codex', endpoint: '/api/cli/codex/status', fallbackCommand: 'codex' },
         { provider: 'gemini', endpoint: '/api/cli/gemini/status', fallbackCommand: 'gemini' },
         { provider: 'openrouter', endpoint: '/api/cli/openrouter/status', fallbackCommand: 'openrouter' },
+        { provider: 'nano', endpoint: '/api/cli/nano/status', fallbackCommand: 'nano-claude-code' },
       ];
 
       const results = await Promise.all(checks.map(async ({ provider: nextProvider, endpoint, fallbackCommand }) => {
@@ -474,7 +556,7 @@ function ChatInterface({
 
   useEffect(() => {
     if (providerAvailability[provider]?.cliAvailable === false) {
-      const fallbackProvider = (['claude', 'cursor', 'codex', 'gemini', 'openrouter'] as const).find(
+      const fallbackProvider = (['claude', 'cursor', 'codex', 'gemini', 'openrouter', 'local', 'nano'] as const).find(
         (candidate) => providerAvailability[candidate]?.cliAvailable !== false,
       );
 
@@ -562,11 +644,11 @@ function ChatInterface({
   }, [selectedProject?.name, selectedSession?.id]);
 
   useEffect(() => {
-    setPreviewFile(null);
+    setEditingFile(null);
   }, [selectedSession?.id, selectedProject?.name]);
 
   useEffect(() => {
-    if (!previewFile) {
+    if (!editingFile) {
       return undefined;
     }
 
@@ -576,12 +658,12 @@ function ChatInterface({
       }
 
       event.stopPropagation();
-      setPreviewFile(null);
+      setEditingFile(null);
     };
 
     document.addEventListener('keydown', handlePreviewEscape);
     return () => document.removeEventListener('keydown', handlePreviewEscape);
-  }, [previewFile]);
+  }, [editingFile]);
 
   useEffect(() => {
     if (!isLoading || !canAbortSession) {
@@ -593,6 +675,7 @@ function ChatInterface({
         return;
       }
 
+      if (showCommandMenu || showFileDropdown || editingFile || document.querySelector('dialog[open]') || (event.target instanceof Element && event.target.closest('[data-queue-editor]'))) return;
       event.preventDefault();
       handleAbortSession();
     };
@@ -601,7 +684,7 @@ function ChatInterface({
     return () => {
       document.removeEventListener('keydown', handleGlobalEscape, { capture: true });
     };
-  }, [canAbortSession, handleAbortSession, isLoading]);
+  }, [canAbortSession, handleAbortSession, isLoading, showCommandMenu, showFileDropdown, editingFile]);
 
   const prevIsLoadingForProcessingRef = useRef(false);
   useEffect(() => {
@@ -704,6 +787,7 @@ function ChatInterface({
     setIsShellEditPromptOpen(false);
     setSidebarTab('shell');
     setIsSidebarCollapsed(false);
+    setMobileToolsOpen(true);
   }, []);
 
   const isEmpty = chatMessages.length === 0 && !isLoadingSessionMessages && !selectedSession && !currentSessionId;
@@ -735,24 +819,25 @@ function ChatInterface({
 
   return (
     <>
-      <div className={`h-full flex min-h-0 ${isMobile ? 'flex-col' : 'flex-row'}`}>
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div data-chat-workspace className={`relative h-full flex min-h-0 ${isMobile ? 'flex-col' : 'flex-row'}`}>
+        {isMobile && !mobileToolsOpen && <div className="flex shrink-0 justify-end border-b border-border px-3 py-1"><Button variant="ghost" size="sm" ref={mobileToolsTrigger} onClick={() => setMobileToolsOpen(true)}>{t('common:workbench.researchTools')}</Button></div>}
+        <div className={`relative min-h-0 min-w-0 flex-1 flex-col ${isMobile && mobileToolsOpen ? 'hidden' : 'flex'}`}>
           <div className={`flex min-h-0 flex-1 flex-col ${isEmpty ? 'justify-start pt-[18vh] overflow-y-auto' : ''}`}>
         {shouldShowImportedProjectAnalysisPrompt && (
           <div className="mx-auto mt-4 w-full max-w-3xl px-3 sm:px-4">
-            <div className="rounded-xl border border-border bg-card/95 shadow-sm px-4 py-4 sm:px-5">
+            <div className="rounded-lg border border-border bg-card px-4 py-4 sm:px-5">
               <div className="flex flex-col gap-4">
                 <div>
-                  <h3 className="text-sm font-semibold text-foreground">Analyze Imported Project?</h3>
+                  <h3 className="text-sm font-semibold text-foreground">{t('common:importedAnalysis.title')}</h3>
                   <p className="mt-1 text-sm text-muted-foreground">
-                    Start a new session to scan this workspace, analyze the project structure and implementation, and summarize next steps.
+                    {t('common:importedAnalysis.description')}
                   </p>
                 </div>
 
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
                   <div className="grid gap-3 sm:grid-cols-2 sm:gap-4">
                     <label className="flex flex-col gap-1.5">
-                      <span className="text-xs font-medium text-muted-foreground">Provider</span>
+                      <span className="text-xs font-medium text-muted-foreground">{t('common:importedAnalysis.provider')}</span>
                       <select
                         value={importedProjectAnalysisProvider}
                         onChange={(event) => setImportedProjectAnalysisProvider(event.target.value as Provider)}
@@ -762,7 +847,7 @@ function ChatInterface({
                           const unavailable = providerAvailability[id]?.cliAvailable === false;
                           return (
                             <option key={id} value={id} disabled={unavailable}>
-                              {unavailable ? `${label} (Not installed)` : label}
+                              {unavailable ? `${label} (${t('common:importedAnalysis.unavailable')})` : label}
                             </option>
                           );
                         })}
@@ -770,7 +855,7 @@ function ChatInterface({
                     </label>
 
                     <label className="flex flex-col gap-1.5">
-                      <span className="text-xs font-medium text-muted-foreground">Model</span>
+                      <span className="text-xs font-medium text-muted-foreground">{t('common:importedAnalysis.model')}</span>
                       <select
                         value={importedProjectAnalysisModel}
                         onChange={(event) => handleImportedProjectAnalysisModelChange(event.target.value)}
@@ -785,17 +870,17 @@ function ChatInterface({
 
                   <div className="flex gap-2 sm:flex-shrink-0">
                     <Button variant="outline" onClick={handleImportedProjectAnalysisDismiss}>
-                      Not Now
+                      {t('common:importedAnalysis.dismiss')}
                     </Button>
                     <Button onClick={handleImportedProjectAnalysisConfirm}>
-                      Analyze Project
+                      {t('common:importedAnalysis.confirm')}
                     </Button>
                   </div>
                 </div>
 
                 {providerAvailability[importedProjectAnalysisProvider]?.cliAvailable === false && (
                   <p className="text-xs text-amber-700 dark:text-amber-300">
-                    {providerAvailability[importedProjectAnalysisProvider]?.installHint || 'Selected provider is not installed.'}
+                    {providerAvailability[importedProjectAnalysisProvider]?.installHint || t('common:importedAnalysis.unavailable')}
                   </p>
                 )}
 
@@ -827,10 +912,9 @@ function ChatInterface({
           loadAllJustFinished={loadAllJustFinished}
           showLoadAllOverlay={showLoadAllOverlay}
           createDiff={createDiff}
-          onFileOpen={handleFilePreview}
+          onFileOpen={handleFileOpen}
           onShowSettings={onShowSettings}
           onGrantToolPermission={handleGrantToolPermission}
-          onSuggestShellEdit={handleOpenShellEditPrompt}
           autoExpandTools={autoExpandTools}
           showRawParameters={showRawParameters}
           showThinking={showThinking}
@@ -839,9 +923,16 @@ function ChatInterface({
           statusText={statusTextOverride || claudeStatus?.text}
           newSessionMode={newSessionMode}
           onRetry={handleRetry}
+          onCopyMessage={handleCopyMessage}
+          onResendMessage={handleResendMessage}
+          onEditMessage={handleEditMessage}
+          onSuggestShellEdit={handleOpenShellEditPrompt}
         />
 
         <ChatComposer
+          isPreparing={isPreparing}
+          isQueueRestoring={isQueueRestoring}
+          queueContent={messageQueue.items.length > 0 || messageQueue.storageError ? <MessageQueueView queue={messageQueue} onFocusComposer={() => textareaRef.current?.focus()} /> : undefined}
           pendingPermissionRequests={pendingPermissionRequests}
           handlePermissionDecision={handlePermissionDecision}
           handleGrantToolPermission={handleGrantToolPermission}
@@ -857,6 +948,7 @@ function ChatInterface({
           setThinkingMode={setThinkingMode}
           codexReasoningEffort={codexReasoningEffort}
           setCodexReasoningEffort={setCodexReasoningEffort}
+          harnessModels={harnessModels}
           geminiThinkingMode={geminiThinkingMode}
           setGeminiThinkingMode={setGeminiThinkingMode}
           tokenBudget={tokenBudget}
@@ -929,6 +1021,8 @@ function ChatInterface({
           setOpenrouterModel={setOpenrouterModel}
           localModel={localModel}
           setLocalModel={setLocalModel}
+          nanoModel={nanoModel}
+          setNanoModel={setNanoModel}
           providerAvailability={providerAvailability}
           newSessionMode={newSessionMode}
           onNewSessionModeChange={onNewSessionModeChange}
@@ -943,9 +1037,33 @@ function ChatInterface({
           />
         )}
 
+        {editingFile && selectedProject && (
+          <LazyLoadBoundary resetKey={editingFile.path} onClose={handleCloseEditor}>
+            <Suspense
+              fallback={(
+                <div className="flex h-full items-center justify-center text-sm text-muted-foreground" role="status" aria-live="polite">
+                  <div className="mr-2 h-5 w-5 animate-spin rounded-full border-2 border-muted border-t-primary" />
+                  {t('common:mainContent.loading')}
+                </div>
+              )}
+            >
+              <CodeEditor
+                file={editingFile}
+                onClose={handleCloseEditor}
+                projectPath={selectedProject.fullPath || selectedProject.path}
+                selectedProject={selectedProject}
+                onStartWorkspaceQa={onStartWorkspaceQa}
+                displayMode="embedded"
+              />
+            </Suspense>
+          </LazyLoadBoundary>
+        )}
+
           </div>
         </div>
 
+        <div className={isMobile ? `absolute inset-0 z-20 flex-col bg-background ${mobileToolsOpen ? 'flex' : 'hidden'}` : 'contents'}>
+          {isMobile && <div className="flex shrink-0 items-center justify-between border-b border-border px-4 py-2"><span className="text-sm font-medium">{t('common:workbench.researchTools')}</span><Button variant="ghost" size="sm" onClick={() => { setMobileToolsOpen(false); requestAnimationFrame(() => mobileToolsTrigger.current?.focus()); }}>{t('common:buttons.close')}</Button></div>}
         <ChatContextSidebar
           selectedProject={selectedProject}
           selectedSession={selectedSession}
@@ -953,51 +1071,24 @@ function ChatInterface({
           provider={provider}
           newSessionMode={newSessionMode}
           chatMessages={chatMessages}
-          onFileOpen={handleFilePreview}
+          onFileOpen={handleFileOpen}
           activeSidebarTab={sidebarTab}
           onSidebarTabChange={setSidebarTab}
           isCollapsed={isSidebarCollapsed}
           onCollapsedChange={setIsSidebarCollapsed}
           onStartWorkspaceQa={onStartWorkspaceQa}
-          onStartTask={handleStartTaskInChat}
+          onStartTask={(prompt, task) => { handleStartTaskInChat(prompt, task); setMobileToolsOpen(false); }}
         />
-      </div>
-
-      {previewFile && selectedProject && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
-          onClick={handleClosePreview}
-        >
-          <div
-            className="relative flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-xl"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <button
-              type="button"
-              onClick={handleClosePreview}
-              className="absolute right-3 top-3 z-10 inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
-              title={t('sessionContext.preview.closePreview')}
-            >
-              <X className="h-5 w-5" />
-            </button>
-            <div className="min-h-0 flex-1 overflow-y-auto">
-              <ChatContextFilePreview
-                projectName={selectedProject.name}
-                file={previewFile}
-                onOpenInEditor={handleOpenPreviewInEditor}
-              />
-            </div>
-          </div>
         </div>
-      )}
+      </div>
 
       {isShellEditPromptOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center px-4">
           <div
-            className="absolute inset-0 bg-black/50 backdrop-blur-sm"
+            className="absolute inset-0 bg-black/50"
             onClick={handleCloseShellEditPrompt}
           />
-          <div className="relative z-10 w-full max-w-md rounded-2xl border border-border bg-background shadow-2xl">
+          <div className="relative z-10 w-full max-w-md rounded-lg border border-border bg-background shadow-xl">
             <div className="px-5 py-4">
               <h3 className="text-base font-semibold text-foreground">
                 {t('shell.historyEdit.promptTitle')}
@@ -1018,7 +1109,7 @@ function ChatInterface({
         </div>
       )}
 
-      <QuickSettingsPanel />
+      <BtwOverlay state={btwOverlay} onClose={closeBtwOverlay} />
     </>
   );
 }

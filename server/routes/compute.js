@@ -93,6 +93,9 @@ router.put('/nodes/:id', async (req, res) => {
         updated.password = password;
       }
       // If no new password provided, keep existing
+    } else if (authType === 'agent') {
+      delete updated.keyPath;
+      delete updated.password;
     }
 
     // Slurm config
@@ -340,11 +343,11 @@ router.get('/config', async (req, res) => {
       return res.json({ configured: false, host: '', user: '', workDir: '~', authType: 'key', keyPath: '', hasPassword: false });
     }
     res.json({
-      configured: !!(node.host && node.user && (node.keyPath || node.password)),
+      configured: !!(node.host && node.user),
       host: node.host || '',
       user: node.user || '',
       workDir: node.workDir || '~',
-      authType: node.keyPath ? 'key' : (node.password ? 'password' : 'key'),
+      authType: node.keyPath ? 'key' : (node.password ? 'password' : 'agent'),
       keyPath: node.keyPath || '',
       hasPassword: !!node.password,
       type: node.type || 'direct',
@@ -495,10 +498,40 @@ router.get('/local/monitor', async (_req, res) => {
   }
 });
 
+// GET /api/compute/check-available - Quick compute availability check for aris-compute-guard
+router.get('/check-available', async (req, res) => {
+  try {
+    const { checkComputeAvailability } = await import('../utils/computeCheck.js');
+    const environment = req.query.environment || 'auto';
+    const result = await checkComputeAvailability(environment);
+
+    res.json({
+      success: true,
+      available: result.available,
+      environment,
+      reason: result.reason,
+      gpus: result.gpus || [],
+      freeGpuCount: result.freeCount || 0,
+      suggestions: result.suggestions || [],
+      ...(result.remoteNode ? { remoteNode: result.remoteNode } : {}),
+      timestamp: Date.now(),
+    });
+  } catch (error) {
+    console.error('Error checking compute availability:', error);
+    res.json({
+      success: false,
+      available: false,
+      reason: 'Compute check failed — see server logs for details',
+      suggestions: ['Check system configuration and try again'],
+      timestamp: Date.now(),
+    });
+  }
+});
+
 router.get('/status', async (req, res) => {
   try {
     const node = await getActiveNode();
-    const configured = !!(node && node.host && node.user && (node.keyPath || node.password));
+    const configured = !!(node && node.host && node.user);
     res.json({
       configured,
       host: node?.host || '',
