@@ -151,7 +151,7 @@ function showStatus() {
     console.log(`      ${c.dim('>')} Use ${c.bright('dr-claw --port 8080')} to run on a custom port`);
     console.log(`      ${c.dim('>')} Use ${c.bright('dr-claw --database-path /path/to/db')} for custom database`);
     console.log(`      ${c.dim('>')} Run ${c.bright('dr-claw help')} for all options`);
-    console.log(`      ${c.dim('>')} Legacy alias ${c.bright('vibelab')} is still supported during transition (Deprecation: V2.0, Q3 2026)`);
+    console.log(`      ${c.dim('>')} Legacy alias ${c.bright('vibelab')} is deprecated. Use dr-claw for new scripts.`);
     console.log(`      ${c.dim('>')} Access the UI at http://localhost:${process.env.PORT || '3001'}\n`);
 }
 
@@ -347,6 +347,9 @@ function parseArgs(args) {
 
 // Main CLI handler
 async function main() {
+    if (/^vibelab(?:\.cmd)?$/i.test(path.basename(process.argv[1] || ''))) {
+        console.warn("The 'vibelab' command is deprecated. Please use 'dr-claw' instead.");
+    }
     const args = process.argv.slice(2);
     const { command, options } = parseArgs(args);
 

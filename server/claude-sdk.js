@@ -501,7 +501,7 @@ async function loadMcpConfig(cwd) {
  * @param {Object} ws - WebSocket connection
  * @returns {Promise<void>}
  */
-async function queryClaudeSDK(command, options = {}, ws) {
+async function queryClaudeSDK(command, options = {}, ws, releaseTurn) {
   const { sessionId, sessionMode, stageTagKeys, stageTagSource = 'task_context' } = options;
   let capturedSessionId = sessionId;
   let sessionCreatedSent = false;
@@ -654,21 +654,17 @@ async function queryClaudeSDK(command, options = {}, ws) {
       return { behavior: 'deny', message: decision.message ?? 'User denied tool use' };
     };
 
-    // Set stream-close timeout for interactive tools (Query constructor reads it synchronously). Claude Agent SDK has a default of 5s and this overrides it
-    const prevStreamTimeout = process.env.CLAUDE_CODE_STREAM_CLOSE_TIMEOUT;
-    process.env.CLAUDE_CODE_STREAM_CLOSE_TIMEOUT = '300000';
+    // Keep interactive-tool settings local to this subprocess. Mutating the
+    // server environment lets concurrent main turns and /btw requests collide.
+    sdkOptions.env = {
+      ...(sdkOptions.env ?? process.env),
+      CLAUDE_CODE_STREAM_CLOSE_TIMEOUT: '300000',
+    };
 
     const queryInstance = query({
       prompt: finalCommand,
       options: sdkOptions
     });
-
-    // Restore immediately — Query constructor already captured the value
-    if (prevStreamTimeout !== undefined) {
-      process.env.CLAUDE_CODE_STREAM_CLOSE_TIMEOUT = prevStreamTimeout;
-    } else {
-      delete process.env.CLAUDE_CODE_STREAM_CLOSE_TIMEOUT;
-    }
 
     // Track the query instance for abort capability
     if (capturedSessionId) {
@@ -784,9 +780,10 @@ async function queryClaudeSDK(command, options = {}, ws) {
 
     // Keep post-run housekeeping out of the completion critical path so the UI
     // can settle immediately after the model finishes streaming.
+    if (capturedSessionId) removeSession(capturedSessionId);
+    releaseTurn?.();
     const completionTasks = [];
     if (capturedSessionId) {
-      removeSession(capturedSessionId);
       completionTasks.push(flushClaudeSessionIndexReconcile(sessionProjectPath, capturedSessionId));
     }
     completionTasks.push(cleanupTempFiles(tempImagePaths, tempDir));
@@ -827,6 +824,7 @@ async function queryClaudeSDK(command, options = {}, ws) {
       sessionId: capturedSessionId || sessionId || null
     });
 
+    releaseTurn?.();
     const errorTasks = [];
     if (capturedSessionId) {
       errorTasks.push(flushClaudeSessionIndexReconcile(sessionProjectPath, capturedSessionId));
@@ -907,7 +905,11 @@ function getActiveClaudeSDKSessions() {
  * One-shot, tool-free side question (Claude Code /btw-style). Does not resume the main SDK session.
  */
 async function runClaudeBtw({ question, transcript, cwd, model, signal }) {
+  if (signal?.aborted) return { answer: '' };
   const userBlock = buildBtwUserMessage(question, transcript);
+  const abortController = new AbortController();
+  const abort = () => abortController.abort();
+  signal?.addEventListener('abort', abort, { once: true });
 
   const sdkOptions = {
     cwd: cwd || process.cwd(),
@@ -917,10 +919,9 @@ async function runClaudeBtw({ question, transcript, cwd, model, signal }) {
     settingSources: [],
     systemPrompt: BTW_SYSTEM_PROMPT,
     permissionMode: 'default',
+    abortController,
+    env: { ...process.env, CLAUDE_CODE_STREAM_CLOSE_TIMEOUT: '120000' },
   };
-
-  const prevStreamTimeout = process.env.CLAUDE_CODE_STREAM_CLOSE_TIMEOUT;
-  process.env.CLAUDE_CODE_STREAM_CLOSE_TIMEOUT = '120000';
 
   let answer = '';
   let lastError = null;
@@ -949,11 +950,7 @@ async function runClaudeBtw({ question, transcript, cwd, model, signal }) {
     }
     throw new Error(err?.message || String(err));
   } finally {
-    if (prevStreamTimeout !== undefined) {
-      process.env.CLAUDE_CODE_STREAM_CLOSE_TIMEOUT = prevStreamTimeout;
-    } else {
-      delete process.env.CLAUDE_CODE_STREAM_CLOSE_TIMEOUT;
-    }
+    signal?.removeEventListener('abort', abort);
   }
 
   if (signal?.aborted) {

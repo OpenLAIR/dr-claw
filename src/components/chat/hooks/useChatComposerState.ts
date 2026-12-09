@@ -23,7 +23,7 @@ import type { GeminiThinkingModeId } from '../../../../shared/geminiThinkingSupp
 import { getSupportedGeminiThinkingModes } from '../../../../shared/geminiThinkingSupport';
 
 import { grantToolPermission } from '../utils/chatPermissions';
-import { isSideQuestionCommand } from '../utils/composerSubmit';
+import { isSideQuestionCommand, shouldClearProviderSession } from '../utils/composerSubmit';
 import { applyEditedMessageToHistory, createChatMessageId } from '../utils/chatMessages';
 import { clearSessionTimerStart, getProviderSettingsKey, persistSessionTimerStart, safeLocalStorage } from '../utils/chatStorage';
 import { hasUnsavedComposerDraft, normalizeProgrammaticDraft, resolveLineHeightPx } from '../utils/composerUtils';
@@ -1317,10 +1317,9 @@ export function useChatComposerState({
         // This prevents interrupted chats from being treated as brand new sessions.
         const routedSessionId = getRouteSessionId();
 
-        // If we're on the root path with no routed session AND no selected session,
-        // treat it as an explicit new session start and clear any stale provider-specific session IDs.
-        const isExplicitNewSessionStart = window.location.pathname === '/' && !routedSessionId && !selectedSession?.id;
-        if (isExplicitNewSessionStart && typeof window !== 'undefined') {
+        const pendingViewSessionId = pendingViewSessionRef.current?.sessionId || null;
+        const activeSessionId = queuedSessionId || currentSessionId || selectedSession?.id || routedSessionId || pendingViewSessionId;
+        if (typeof window !== 'undefined' && shouldClearProviderSession(window.location.pathname, activeSessionId)) {
           sessionStorage.removeItem('geminiSessionId');
           sessionStorage.removeItem('cursorSessionId');
           sessionStorage.removeItem('pendingSessionId');
@@ -1332,14 +1331,7 @@ export function useChatComposerState({
             : provider === 'cursor'
             ? sessionStorage.getItem('cursorSessionId')
             : null;
-        const pendingViewSessionId = pendingViewSessionRef.current?.sessionId || null;
-        const effectiveSessionId =
-          queuedSessionId ||
-          currentSessionId ||
-          selectedSession?.id ||
-          routedSessionId ||
-          pendingViewSessionId ||
-          providerSessionId;
+        const effectiveSessionId = activeSessionId || providerSessionId;
         const isNewSession = !effectiveSessionId;
         const sessionToActivate = effectiveSessionId || `${TEMP_SESSION_PREFIX}${Date.now()}`;
 

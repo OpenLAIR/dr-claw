@@ -982,12 +982,12 @@ For setup help and troubleshooting, see [FAQ](docs/faq.md).
 
 Dr. Claw was previously known as **VibeLab**. For users migrating from VibeLab, we provide a compatibility layer during the transition phase:
 
-- **CLI Alias**: The `vibelab` command is still supported as an alias for `drclaw` but will issue a deprecation warning.
+- **CLI Alias**: The deprecated `vibelab` command still works. Use `dr-claw` with the npm package and `drclaw` with the Python agent harness.
 - **Python Package**: The `VibeLab` class in the `agent-harness` is deprecated; please use the `DrClaw` class instead.
 - **Session Files**: The CLI now defaults to `~/.drclaw_session.json` but will automatically check for and migrate `~/.vibelab_session.json` if found.
 - **Environment Variables**: `DRCLAW_URL` and `DRCLAW_TOKEN` are preferred, but `VIBELAB_URL` and `VIBELAB_TOKEN` are still supported as fallbacks.
 
-**Timeline**: We plan to remove legacy `vibelab` support in Version 2.0 (estimated Q3 2026). Please update your scripts and integrations as soon as possible.
+**Timeline**: The CLI alias will remain available throughout the current major release. Removal requires a major release and at least 90 days of advance notice in the release notes. No removal date has been announced.
 
 ## License
 

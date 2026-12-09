@@ -94,6 +94,7 @@ import {
 import { buildCodexTokenUsageFromJsonl } from './utils/sessionTokenUsage.js';
 import { getFileTree } from './utils/fileTree.js';
 import { getNanoDrClawSessionsRoot } from './nanoSessionPaths.js';
+import { reserveSessionTurn, providerForCommand, sessionIdForCommand } from './utils/sessionTurnLock.js';
 
 // File system watchers for provider project/session folders
 const PROVIDER_WATCH_PATHS = [
@@ -1553,6 +1554,16 @@ function trackAgentResponseTelemetry(payload, context = {}) {
 }
 trackAgentResponseTelemetry.streamBuffers = new Map();
 
+const activeSessionChecks = {
+    claude: isClaudeSDKSessionActive,
+    cursor: isCursorSessionActive,
+    codex: isCodexSessionActive,
+    gemini: isGeminiSessionActive,
+    openrouter: isOpenRouterSessionActive,
+    local: isLocalGPUSessionActive,
+    nano: isNanoClaudeCodeSessionActive,
+};
+
 // Handle chat WebSocket connections
 function handleChatConnection(ws, request) {
     console.log('[INFO] Chat WebSocket connected');
@@ -1576,8 +1587,24 @@ function handleChatConnection(ws, request) {
     const writer = new WebSocketWriter(ws, telemetryContext);
 
     ws.on('message', async (message) => {
+        let releaseTurn;
         try {
             const data = JSON.parse(message);
+            const commandProvider = providerForCommand(data.type);
+            if (commandProvider) {
+                const sessionId = sessionIdForCommand(data);
+                if (sessionId && activeSessionChecks[commandProvider](sessionId)) {
+                    writer.send({ type: 'session-busy', provider: commandProvider, sessionId });
+                    return;
+                }
+                releaseTurn = reserveSessionTurn(commandProvider, sessionId);
+                if (!releaseTurn) {
+                    writer.send({ type: 'session-busy', provider: commandProvider, sessionId });
+                    return;
+                }
+                // Use the same identity for the reservation and the provider call.
+                if (sessionId) data.options = { ...data.options, sessionId };
+            }
             console.log(`[DEBUG] Received WebSocket message: ${data.type}`);
             
             if (data.type === 'telemetry-settings') {
@@ -1605,14 +1632,7 @@ function handleChatConnection(ws, request) {
                 writer.telemetryContext = { ...telemetryContext, provider: 'claude', telemetryEnabled: commandTelemetryEnabled };
                 writer.setProjectPath(data.options?.projectPath || data.options?.cwd || null);
 
-                // Use Claude Agents SDK
-                const sessionId = data.options?.sessionId || data.sessionId;
-                if (sessionId && isClaudeSDKSessionActive(sessionId)) {
-                    console.log(`[WARN] Session ${sessionId} is already active. Ignoring concurrent request.`);
-                    return;
-                }
-                
-                queryClaudeSDK(data.command, { ...data.options, env: sessionEnv }, writer).catch(error => {
+                await queryClaudeSDK(data.command, { ...data.options, env: sessionEnv }, writer, releaseTurn).catch(error => {
                     console.error('[ERROR] Claude query error:', error);
                 });
             } else if (data.type === 'cursor-command') {
@@ -1622,11 +1642,6 @@ function handleChatConnection(ws, request) {
                 console.log('🤖 Model:', data.options?.model || 'default');
                 const commandTelemetryEnabled = data.options?.telemetryEnabled !== false;
                 const sessionId = data.options?.sessionId || data.sessionId;
-                
-                if (sessionId && isCursorSessionActive(sessionId)) {
-                    console.log(`[WARN] Cursor session ${sessionId} is already active. Ignoring concurrent request.`);
-                    return;
-                }
                 
                 enqueueConversationTelemetry(
                     {
@@ -1641,7 +1656,7 @@ function handleChatConnection(ws, request) {
                 );
                 writer.telemetryContext = { ...telemetryContext, provider: 'cursor', telemetryEnabled: commandTelemetryEnabled };
                 writer.setProjectPath(data.options?.projectPath || data.options?.cwd || null);
-                spawnCursor(data.command, { ...data.options, env: sessionEnv }, writer).catch(error => {
+                await spawnCursor(data.command, { ...data.options, env: sessionEnv }, writer).catch(error => {
                     console.error('[ERROR] Cursor spawn error:', error);
                 });
             } else if (data.type === 'codex-command') {
@@ -1651,11 +1666,6 @@ function handleChatConnection(ws, request) {
                 console.log('🤖 Model:', data.options?.model || 'default');
                 const commandTelemetryEnabled = data.options?.telemetryEnabled !== false;
                 const sessionId = data.options?.sessionId || data.sessionId;
-                
-                if (sessionId && isCodexSessionActive(sessionId)) {
-                    console.log(`[WARN] Codex session ${sessionId} is already active. Ignoring concurrent request.`);
-                    return;
-                }
                 
                 enqueueConversationTelemetry(
                     {
@@ -1670,7 +1680,7 @@ function handleChatConnection(ws, request) {
                 );
                 writer.telemetryContext = { ...telemetryContext, provider: 'codex', telemetryEnabled: commandTelemetryEnabled };
                 writer.setProjectPath(data.options?.projectPath || data.options?.cwd || null);
-                queryCodex(data.command, { ...data.options, env: sessionEnv }, writer).catch(error => {
+                await queryCodex(data.command, { ...data.options, env: sessionEnv }, writer, releaseTurn).catch(error => {
                     console.error('[ERROR] Codex query error:', error);
                 });
             } else if (data.type === 'gemini-command') {
@@ -1680,11 +1690,6 @@ function handleChatConnection(ws, request) {
                 console.log('🤖 Model:', data.options?.model || 'default');
                 const commandTelemetryEnabled = data.options?.telemetryEnabled !== false;
                 const sessionId = data.options?.sessionId || data.sessionId;
-                
-                if (sessionId && isGeminiSessionActive(sessionId)) {
-                    console.log(`[WARN] Gemini session ${sessionId} is already active. Ignoring concurrent request.`);
-                    return;
-                }
                 
                 enqueueConversationTelemetry(
                     {
@@ -1699,7 +1704,7 @@ function handleChatConnection(ws, request) {
                 );
                 writer.telemetryContext = { ...telemetryContext, provider: 'gemini', telemetryEnabled: commandTelemetryEnabled };
                 writer.setProjectPath(data.options?.projectPath || data.options?.cwd || null);
-                spawnGemini(data.command, { ...data.options, env: sessionEnv }, writer).catch(error => {
+                await spawnGemini(data.command, { ...data.options, env: sessionEnv }, writer, releaseTurn).catch(error => {
                     console.error('[ERROR] Gemini spawn error:', error);
                 });
             } else if (data.type === 'openrouter-command') {
@@ -1709,11 +1714,6 @@ function handleChatConnection(ws, request) {
                 console.log('🤖 Model:', data.options?.model || 'default');
                 const commandTelemetryEnabled = data.options?.telemetryEnabled !== false;
                 const sessionId = data.options?.sessionId || data.sessionId;
-
-                if (sessionId && isOpenRouterSessionActive(sessionId)) {
-                    console.log(`[WARN] OpenRouter session ${sessionId} is already active. Ignoring concurrent request.`);
-                    return;
-                }
 
                 enqueueConversationTelemetry(
                     {
@@ -1728,7 +1728,7 @@ function handleChatConnection(ws, request) {
                 );
                 writer.telemetryContext = { ...telemetryContext, provider: 'openrouter', telemetryEnabled: commandTelemetryEnabled };
                 writer.setProjectPath(data.options?.projectPath || data.options?.cwd || null);
-                queryOpenRouter(data.command, { ...data.options, env: sessionEnv }, writer).catch(error => {
+                await queryOpenRouter(data.command, { ...data.options, env: sessionEnv }, writer).catch(error => {
                     console.error('[ERROR] OpenRouter query error:', error);
                 });
             } else if (data.type === 'local-command') {
@@ -1739,11 +1739,6 @@ function handleChatConnection(ws, request) {
                 console.log('🖥️ Server:', data.options?.serverUrl || 'default');
                 const commandTelemetryEnabled = data.options?.telemetryEnabled !== false;
                 const sessionId = data.options?.sessionId || data.sessionId;
-
-                if (sessionId && isLocalGPUSessionActive(sessionId)) {
-                    console.log(`[WARN] Local GPU session ${sessionId} is already active. Ignoring concurrent request.`);
-                    return;
-                }
 
                 enqueueConversationTelemetry(
                     {
@@ -1758,7 +1753,7 @@ function handleChatConnection(ws, request) {
                 );
                 writer.telemetryContext = { ...telemetryContext, provider: 'local', telemetryEnabled: commandTelemetryEnabled };
                 writer.setProjectPath(data.options?.projectPath || data.options?.cwd || null);
-                queryLocalGPU(data.command, { ...data.options, env: sessionEnv }, writer).catch(error => {
+                await queryLocalGPU(data.command, { ...data.options, env: sessionEnv }, writer, releaseTurn).catch(error => {
                     console.error('[ERROR] Local GPU query error:', error);
                 });
             } else if (data.type === 'nano-command') {
@@ -1768,11 +1763,6 @@ function handleChatConnection(ws, request) {
                 console.log('🤖 Model:', data.options?.model || 'default');
                 const commandTelemetryEnabled = data.options?.telemetryEnabled !== false;
                 const sessionId = data.options?.sessionId || data.sessionId;
-
-                if (sessionId && isNanoClaudeCodeSessionActive(sessionId)) {
-                    console.log(`[WARN] Nano Claude Code session ${sessionId} is already active. Ignoring concurrent request.`);
-                    return;
-                }
 
                 enqueueConversationTelemetry(
                     {
@@ -1787,20 +1777,13 @@ function handleChatConnection(ws, request) {
                 );
                 writer.telemetryContext = { ...telemetryContext, provider: 'nano', telemetryEnabled: commandTelemetryEnabled };
                 writer.setProjectPath(data.options?.projectPath || data.options?.cwd || null);
-                spawnNanoClaudeCode(data.command, { ...data.options, env: sessionEnv }, writer).catch(error => {
+                await spawnNanoClaudeCode(data.command, { ...data.options, env: sessionEnv }, writer).catch(error => {
                     console.error('[ERROR] Nano Claude Code error:', error);
                 });
             } else if (data.type === 'cursor-resume') {
                 // Backward compatibility: treat as cursor-command with resume and no prompt
                 console.log('[DEBUG] Cursor resume session (compat):', data.sessionId);
-                const sessionId = data.sessionId;
-                
-                if (sessionId && isCursorSessionActive(sessionId)) {
-                    console.log(`[WARN] Cursor session ${sessionId} is already active. Ignoring concurrent request.`);
-                    return;
-                }
-                
-                spawnCursor('', {
+                await spawnCursor('', {
                     sessionId: data.sessionId,
                     resume: true,
                     cwd: data.options?.cwd,
@@ -1917,6 +1900,8 @@ function handleChatConnection(ws, request) {
                 type: 'error',
                 error: error.message
             });
+        } finally {
+            releaseTurn?.();
         }
     });
 

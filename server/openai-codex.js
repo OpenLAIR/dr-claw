@@ -355,7 +355,7 @@ async function cleanupCodexTempFiles(tempImagePaths, tempDir) {
  * @param {object} options - Options including cwd, sessionId, model, permissionMode, modelReasoningEffort
  * @param {WebSocket|object} ws - WebSocket connection or response writer
  */
-export async function queryCodex(command, options = {}, ws) {
+export async function queryCodex(command, options = {}, ws, releaseTurn) {
   const {
     sessionId,
     cwd,
@@ -392,6 +392,12 @@ export async function queryCodex(command, options = {}, ws) {
   let thread;
   let currentSessionId = sessionId || null;
   let provisionalSessionId = null;
+  let turnSession;
+  // Keep this turn's own record. Its cleanup can outlive the next turn.
+  const finishTurn = () => {
+    if (turnSession?.status === 'running') turnSession.status = 'completed';
+    releaseTurn?.();
+  };
   const abortController = new AbortController();
   let tempImagePaths = [];
   let tempDir = null;
@@ -436,13 +442,14 @@ export async function queryCodex(command, options = {}, ws) {
     }
 
     provisionalSessionId = currentSessionId || `codex-${Date.now()}`;
-    activeCodexSessions.set(provisionalSessionId, {
+    turnSession = {
       thread,
       codex,
       status: 'running',
       abortController,
       startTime: Date.now()
-    });
+    };
+    activeCodexSessions.set(provisionalSessionId, turnSession);
 
     const publishSessionId = (resolvedSessionId) => {
       if (!resolvedSessionId || resolvedSessionId === currentSessionId) {
@@ -608,7 +615,8 @@ export async function queryCodex(command, options = {}, ws) {
 
     const actualSessionId = thread.id || currentSessionId || provisionalSessionId;
 
-    // Send completion event immediately so the UI can settle
+    // Once the UI sees completion it can immediately dispatch a queued turn.
+    finishTurn();
     sendMessage(ws, {
       type: 'codex-complete',
       sessionId: currentSessionId,
@@ -653,16 +661,8 @@ export async function queryCodex(command, options = {}, ws) {
     }
 
   } finally {
+    finishTurn();
     await cleanupCodexTempFiles(tempImagePaths, tempDir);
-
-    // Update session status
-    const finalSessionId = currentSessionId || provisionalSessionId;
-    if (finalSessionId) {
-      const session = activeCodexSessions.get(finalSessionId);
-      if (session) {
-        session.status = session.status === 'aborted' ? 'aborted' : 'completed';
-      }
-    }
   }
 }
 
