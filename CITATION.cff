@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-message: "If you use Dr. Claw in your research, please cite the paper below."
+message: "If you use Dr. Claw in your research, please cite the EMNLP 2026 System Demonstrations paper below."
 title: "Dr. Claw: An AI Scientist Workspace for Vibe Research"
 type: software
 authors:
@@ -19,12 +19,10 @@ authors:
     given-names: Siqi
   - family-names: Sun
     given-names: Lichao
-year: 2026
 repository-code: "https://github.com/OpenLAIR/dr-claw"
-url: "https://github.com/OpenLAIR/dr-claw"
-license: "GPL-3.0-or-later AND AGPL-3.0-or-later"
+url: "https://openlair.github.io/dr-claw/"
 preferred-citation:
-  type: article
+  type: conference-paper
   title: "Dr. Claw: An AI Scientist Workspace for Vibe Research"
   authors:
     - family-names: Song
@@ -50,12 +48,20 @@ preferred-citation:
     - family-names: Ye
       given-names: Yanfang
     - family-names: Yu
-      given-names: Philip S.
+      given-names: "Philip S."
     - family-names: Sun
       given-names: Lichao
+  collection-title: "Proceedings of the 2026 Conference on Empirical Methods in Natural Language Processing: System Demonstrations"
   year: 2026
-  month: 8
-  journal: "arXiv preprint arXiv:2609.00365"
-  url: "https://arxiv.org/abs/2609.00365"
-  doi: "10.48550/arXiv.2609.00365"
-  notes: "Accepted to EMNLP 2026 System Demonstrations."
+  month: 10
+  start: 868
+  end: 879
+  doi: "10.18653/2026.emnlp-demos.82"
+  url: "https://aclanthology.org/2026.emnlp-demos.82/"
+  identifiers:
+    - type: doi
+      value: "10.48550/arXiv.2609.00365"
+      description: "arXiv preprint DOI"
+    - type: url
+      value: "https://arxiv.org/abs/2609.00365"
+      description: "arXiv preprint"
