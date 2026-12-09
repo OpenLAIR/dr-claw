@@ -17,15 +17,17 @@ import { Codex } from '@openai/codex-sdk';
 import { promises as fs } from 'fs';
 import path from 'path';
 import os from 'os';
-import { encodeProjectPath, reconcileCodexSessionIndex } from './projects.js';
+import { encodeProjectPath, ensureProjectSkillLinks, reconcileCodexSessionIndex } from './projects.js';
 import { sessionDb } from './database/db.js';
 import { applyStageTagsToSession, recordIndexedSession } from './utils/sessionIndex.js';
 import { classifyError, classifySDKError } from '../shared/errorClassifier.js';
 import { buildTempAttachmentFilename } from './utils/imageAttachmentFiles.js';
 import { buildCodexRealtimeTokenBudget } from './utils/sessionTokenUsage.js';
 import { expandSkillCommand } from './utils/skillExpander.js';
+import { resolveCodexWorkingDirectory } from './utils/codexWorkingDir.js';
 import { CODEX_MODELS } from '../shared/modelConstants.js';
 import { BTW_SYSTEM_PROMPT, buildBtwUserMessage } from './utils/btw.js';
+import { debugLog, isVerboseLogging } from './utils/logger.js';
 
 // Track active sessions
 const activeCodexSessions = new Map();
@@ -241,9 +243,12 @@ function mapPermissionModeToCodexOptions(permissionMode) {
       };
     case 'default':
     default:
+      // codex-cli >= 0.164 rejects `untrusted` ("no longer supported");
+      // `on-request` is its successor and is accepted by older CLIs too.
+      // The workspace-write sandbox still confines what runs without approval.
       return {
         sandboxMode: 'workspace-write',
-        approvalPolicy: 'untrusted'
+        approvalPolicy: 'on-request'
       };
   }
 }
@@ -367,6 +372,20 @@ export async function queryCodex(command, options = {}, ws) {
   } = options;
 
   const workingDirectory = cwd || projectPath || process.cwd();
+  // Codex embeds this path verbatim into an HTTP header; non-ASCII paths crash
+  // the request. Hand the SDK an ASCII symlink while keeping the real path for
+  // dr-claw's own indexing/tags. ASCII paths are returned unchanged.
+  const codexWorkingDirectory = await resolveCodexWorkingDirectory(workingDirectory);
+
+  // Keep the project's skill links in step with the enabled set before the
+  // turn, as the Claude path does. Never for the server's own cwd.
+  if (cwd || projectPath) {
+    try {
+      await ensureProjectSkillLinks(workingDirectory);
+    } catch (err) {
+      console.warn('[codex] Failed to update project skill links:', err.message);
+    }
+  }
   const { sandboxMode, approvalPolicy } = mapPermissionModeToCodexOptions(permissionMode);
 
   let codex;
@@ -389,11 +408,19 @@ export async function queryCodex(command, options = {}, ws) {
     }
 
     // Initialize Codex SDK
-    codex = new Codex(env ? { env } : undefined);
+    // CODEX_CLI_PATH points every Codex call at one explicit binary (see
+    // server/utils/codexCli.js); model discovery already honours it, so the
+    // chat turn must too, or the picker can offer models this binary rejects.
+    const codexPathOverride = String(env?.CODEX_CLI_PATH || process.env.CODEX_CLI_PATH || '').trim();
+    const codexOptions = {
+      ...(env ? { env } : {}),
+      ...(codexPathOverride ? { codexPathOverride } : {}),
+    };
+    codex = new Codex(Object.keys(codexOptions).length > 0 ? codexOptions : undefined);
 
     // Thread options with sandbox and approval settings
     const threadOptions = {
-      workingDirectory,
+      workingDirectory: codexWorkingDirectory,
       skipGitRepoCheck: true,
       sandboxMode,
       approvalPolicy,
@@ -484,18 +511,23 @@ export async function queryCodex(command, options = {}, ws) {
       const itemType = event.item?.type || 'unknown';
       const itemId = event.item?.id || null;
 
-      // Detailed debug logging
-      if (event.item) {
-        const preview = event.item.text ? event.item.text.substring(0, 80) : (event.item.command || '');
-        console.log(`[Codex] ${event.type} | ${itemType} | id=${itemId} | preview="${preview}"`);
-        // Extra logging for command_execution output
-        if (itemType === 'command_execution' && event.type === 'item.completed') {
-          const outLen = event.item.aggregated_output?.length || 0;
-          const outPreview = event.item.aggregated_output?.substring(0, 120) || '(empty)';
-          console.log(`[Codex]   cmd output (${outLen} chars): "${outPreview}"`);
+      // Per-event logging is opt-in (DRCLAW_DEBUG=codex). Unconditionally
+      // logging every SDK event — including the item.updated stream noise that
+      // is discarded a few lines below — produced thousands of console writes
+      // per turn, which blocks the event loop on a Windows console TTY.
+      if (isVerboseLogging('codex')) {
+        if (event.item) {
+          const preview = event.item.text ? event.item.text.substring(0, 80) : (event.item.command || '');
+          console.log(`[Codex] ${event.type} | ${itemType} | id=${itemId} | preview="${preview}"`);
+          // Extra logging for command_execution output
+          if (itemType === 'command_execution' && event.type === 'item.completed') {
+            const outLen = event.item.aggregated_output?.length || 0;
+            const outPreview = event.item.aggregated_output?.substring(0, 120) || '(empty)';
+            console.log(`[Codex]   cmd output (${outLen} chars): "${outPreview}"`);
+          }
+        } else {
+          console.log(`[Codex] ${event.type}`);
         }
-      } else {
-        console.log(`[Codex] ${event.type}`);
       }
 
       // Event filtering:
@@ -522,7 +554,7 @@ export async function queryCodex(command, options = {}, ws) {
 
       // Skip null transforms (empty reasoning, etc.)
       if (!transformed) {
-        console.log(`[Codex] Skipped null transform for ${event.type} | ${itemType}`);
+        debugLog('codex', `[Codex] Skipped null transform for ${event.type} | ${itemType}`);
         continue;
       }
 

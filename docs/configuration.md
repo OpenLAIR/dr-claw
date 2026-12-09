@@ -39,7 +39,8 @@ Dr. Claw is configured through environment variables in a `.env` file at the pro
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `JWT_SECRET` | **Yes** (production) | `claude-ui-dev-secret-change-in-production` | Secret used to sign and verify JWT tokens. **Must** be changed before exposing Dr. Claw outside localhost. Generate one with: `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` |
+| `JWT_SECRET` | No | *(auto-generated, see below)* | Secret used to sign and verify JWT tokens. When unset, Dr. Claw generates a random 256-bit secret on first start and stores it in a `jwt-secret` file next to the database (`DATABASE_PATH`, mode `0600`). Set it explicitly when several instances must accept each other's tokens or when you manage secrets externally. Generate one with: `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`. The former public default `claude-ui-dev-secret-change-in-production` is **rejected at startup**. |
+| `JWT_SECRET_FILE` | No | `<database dir>/jwt-secret` | Path to a file containing the JWT secret. Used only when `JWT_SECRET` is unset. Created with a random value if it does not exist. Handy for Docker/Kubernetes secrets, e.g. `/run/secrets/jwt-secret`. |
 | `API_KEY` | No | *(none — validation skipped)* | When set, every HTTP request must include an `X-Api-Key` header with this value. Useful for restricting access in hosted setups. |
 
 ### Context Window
@@ -72,6 +73,45 @@ Platform mode is an advanced deployment option. Most users should leave these co
 
 ---
 
+## Model Discovery
+
+Dr. Claw asks each harness which models it actually supports rather than relying
+only on the list compiled into the app, so a CLI that ships a new model shows up
+without waiting for a Dr. Claw release.
+
+| Provider | Source | Notes |
+|----------|--------|-------|
+| Claude | Agent SDK `supportedModels()` control request | The menu the bundled Claude Code CLI serves (e.g. `default`, `opus[1m]`, `sonnet`), so it tracks the SDK version Dr. Claw ships. The model configured in `~/.claude/settings.json` (or `CLAUDE_CONFIG_DIR`, or `ANTHROPIC_MODEL`) is added the way the CLI's own `/model` menu adds it. The CLI also accepts ids it does not list, so built-in entries are kept without a deprecated marker. No tokens are consumed and settings/hooks are not loaded during the probe. |
+| Codex | `codex app-server` → `model/list` JSON-RPC | Same catalogue the Codex CLI's own picker reads, including each model's supported reasoning efforts, which drive the reasoning-effort selector. Honours `CODEX_CLI_PATH`. |
+| Gemini | `GET https://generativelanguage.googleapis.com/v1beta/models` | The Gemini CLI has no model-listing command, so the catalogue comes from the Gemini API using the caller's API key (saved in Settings, else `GEMINI_API_KEY` / `GOOGLE_API_KEY`). Non-chat models (TTS, image, music, embeddings, …) are filtered out. Without a key the built-in list is used. Thinking-mode support for a model the table has not seen falls back to its family (Gemini 3: levels, Gemini 2.5: budgets). Note: since 2026-06-18 the Gemini CLI no longer serves individual Google (OAuth) accounts; an API key is required, and Dr. Claw selects API-key auth for the CLI whenever one is configured. |
+| OpenRouter | `GET https://openrouter.ai/api/v1/models` | Public endpoint, no key needed. |
+| Cursor, Nano | Built-in list | These CLIs expose no model-listing command today. |
+| Local GPU | Ollama `/api/tags` | Existing behaviour, unchanged. |
+
+Discovery is strictly additive and never blocks the UI:
+
+- Results are cached for 10 minutes; a failed probe is re-tried after 1 minute
+  so the picker recovers on its own once a CLI is installed or logged in.
+- Every probe has a 15-second hard timeout. If the harness is missing, old,
+  logged out, or unresponsive, the built-in list is used instead.
+- Built-in entries the harness did not report are still returned by the API,
+  flagged `builtIn: true` (and `deprecated: true` where the harness would reject
+  them), so an existing saved model preference is never stranded. Once the
+  harness has answered, the picker shows only what the harness reported (plus
+  the currently selected value): the built-in table is a fallback for when
+  discovery is unavailable, not a second list, so one model does not appear
+  under two names (`claude-fable-5` next to the CLI's `claude-fable-5[1m]`).
+
+### API
+
+| Endpoint | Description |
+|----------|-------------|
+| `GET /api/models/:provider` | Model list for a provider. `source` is `discovered` or `static`. Add `?refresh=1` to bypass the cache. |
+| `POST /api/models/:provider/refresh` | Drop the cache and re-probe — useful right after upgrading or logging into a CLI. |
+| `GET /api/models/providers` | Providers this build can probe. |
+
+---
+
 ## OSS Mode vs Platform Mode
 
 Dr. Claw supports two authentication paths:
@@ -91,7 +131,7 @@ Dr. Claw supports two authentication paths:
 
 Before deploying Dr. Claw on a network (not just `localhost`), review the following:
 
-1. **`JWT_SECRET`** — Replace the default with a strong random string. The default value is public and provides zero security.
+1. **`JWT_SECRET`** — Either set a strong random string or rely on the auto-generated `jwt-secret` file. Back that file up with the database: losing it signs every user out; leaking it lets anyone forge tokens. The historical default is no longer accepted.
 2. **`API_KEY`** — Consider setting an API key to add an extra authentication layer.
 3. **`WORKSPACES_ROOT`** — In Platform mode, ensure this is scoped to a directory you trust. Dr. Claw serves file contents from this tree.
 4. **`.gitignore`** — Verify that `.env` is listed in `.gitignore` (it is by default) so secrets are never committed.
@@ -103,4 +143,4 @@ Before deploying Dr. Claw on a network (not just `localhost`), review the follow
 
 - Variable not taking effect? Check that there is no system environment variable with the same name overriding it.
 - Database errors? See [FAQ — SQLITE_CANTOPEN](./faq.md#8-database-permission-errors-sqlite_cantopen).
-- JWT issues? See [FAQ — JWT_SECRET security warning](./faq.md#11-jwt_secret-security-warning).
+- Server refuses to start with `Refusing to start: the JWT secret ... is the publicly known development default`? Remove that value from `.env` (or from the secret file) and let Dr. Claw generate a new one, or set a fresh random `JWT_SECRET`. Existing logins will need to sign in again.

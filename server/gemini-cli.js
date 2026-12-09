@@ -12,8 +12,11 @@ import { buildTempAttachmentFilename, toPortableAtPath } from './utils/imageAtta
 import { splitLegacyGeminiThoughtContent } from '../shared/geminiThoughtParser.js';
 import { classifyError } from '../shared/errorClassifier.js';
 import { buildGeminiThinkingConfig } from '../shared/geminiThinkingSupport.js';
+import { buildGeminiSystemSettingsOverride } from './utils/geminiSystemSettings.js';
 import { buildMemoryBlock } from './utils/memoryPrompt.js';
+import { COMPUTE_GUARD_BLOCK } from './utils/computeGuardPrompt.js';
 import { expandSkillCommand } from './utils/skillExpander.js';
+import { BUNDLED_SKILLS_DIR, getUserSkillsDir } from './utils/skillRoots.js';
 
 // Use cross-spawn on Windows for better command execution
 const spawnFunction = process.platform === 'win32' ? crossSpawn : spawn;
@@ -457,27 +460,17 @@ function deepMergeObjects(baseValue, overrideValue) {
 }
 
 async function prepareGeminiThinkingSettings(model, thinkingMode, env = {}) {
-  const thinkingConfig = buildGeminiThinkingConfig(model, thinkingMode);
-  if (!thinkingConfig || !model) {
+  const thinkingConfig = model ? buildGeminiThinkingConfig(model, thinkingMode) : null;
+  const built = buildGeminiSystemSettingsOverride({
+    model,
+    thinkingConfig,
+    apiKey: env.GEMINI_API_KEY || env.GOOGLE_API_KEY || null,
+  });
+  if (!built) {
     return null;
   }
 
-  const aliasName = '__dr_claw_session_model';
-  const overrideSettings = {
-    modelConfigs: {
-      customAliases: {
-        [aliasName]: {
-          extends: model,
-          modelConfig: {
-            model,
-            generateContentConfig: {
-              thinkingConfig,
-            },
-          },
-        },
-      },
-    },
-  };
+  const { override: overrideSettings, cliModel: aliasName } = built;
 
   let mergedSettings = overrideSettings;
   const inheritedSettingsPath = env.GEMINI_CLI_SYSTEM_SETTINGS_PATH;
@@ -621,8 +614,9 @@ export async function spawnGemini(command, options = {}, ws) {
       // Memory is prepended to the user prompt because Gemini CLI uses --prompt flag
       // and does not expose a separate system instruction API.
       const memoryBlock = options.userId ? buildMemoryBlock(options.userId) : '';
-      const effectivePrompt = memoryBlock
-        ? `${memoryBlock}\n\n${attachmentResult.modifiedCommand}`
+      const guardedMemory = [memoryBlock, COMPUTE_GUARD_BLOCK].filter(Boolean).join('\n\n').trim();
+      const effectivePrompt = guardedMemory
+        ? `${guardedMemory}\n\n${attachmentResult.modifiedCommand}`
         : `${attachmentResult.modifiedCommand}`;
       args.push('--prompt', effectivePrompt);
 
@@ -631,7 +625,8 @@ export async function spawnGemini(command, options = {}, ws) {
       args.push('--approval-mode', 'yolo');
 
       const includeDirectories = [
-        path.join(process.cwd(), 'skills'),
+        BUNDLED_SKILLS_DIR,
+        getUserSkillsDir(),
         path.join(workingDir, '.agents', 'skills'),
         path.join(workingDir, '.claude', 'skills'),
         path.join(workingDir, '.gemini', 'skills')
@@ -1277,6 +1272,13 @@ export async function spawnGemini(command, options = {}, ws) {
     });
     
     geminiProcess.on('close', async (code) => {
+      // Flush any trailing partial line — Gemini's final JSON event (which carries the
+      // assistant message and final token budget) is not guaranteed to end with '\n'.
+      if (leftOver.trim()) {
+        const finalLine = leftOver;
+        leftOver = '';
+        processingQueue = processingQueue.then(() => processLine(finalLine));
+      }
       await processingQueue;
       if (messageBuffer && (capturedSessionId || sessionId || initialKey)) {
         await persistAssistantMessageBuffer(capturedSessionId || sessionId || initialKey, messageBuffer);

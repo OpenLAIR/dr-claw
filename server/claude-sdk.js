@@ -26,7 +26,11 @@ import { buildTempAttachmentFilename } from './utils/imageAttachmentFiles.js';
 
 import { createRequestId, waitForToolApproval, resolveToolApproval as resolvePermApproval, matchesToolPermission } from './utils/permissions.js';
 import { buildMemoryBlock } from './utils/memoryPrompt.js';
+import { isBundledSkillRead } from './utils/bundledSkillAccess.js';
+import { rewriteUnlinkedSkillCommand } from './utils/skillExpander.js';
 import { BTW_SYSTEM_PROMPT, buildBtwUserMessage } from './utils/btw.js';
+import { COMPUTE_GUARD_BLOCK } from './utils/computeGuardPrompt.js';
+import { debugLog } from './utils/logger.js';
 
 const activeSessions = new Map();
 const pendingClaudeSessionIndexReconciles = new Map();
@@ -96,10 +100,10 @@ function mapCliOptionsToSDK(options = {}) {
     sdkOptions.env = env;
   }
 
-  // Map permission mode
-  if (permissionMode && permissionMode !== 'default') {
-    sdkOptions.permissionMode = permissionMode;
-  }
+  // Map permission mode. Always pass it: since Agent SDK 0.3.322 an omitted
+  // permissionMode is left to Claude Code, so the user's settings defaultMode
+  // (or auto mode) would replace the mode chosen in dr-claw.
+  sdkOptions.permissionMode = permissionMode || 'default';
 
   // Skip the interactive trust/bypass-permissions dialogs that the CLI shows on
   // first launch in a new directory.  These Ink prompts require a TTY and will
@@ -145,12 +149,13 @@ function mapCliOptionsToSDK(options = {}) {
   sdkOptions.model = options.model || CLAUDE_MODELS.DEFAULT;
   console.log(`Using model: ${sdkOptions.model}`);
 
-  // Map system prompt configuration with optional user memory injection
+  // Map system prompt configuration with optional user memory + compute guard injection
   const memoryBlock = options.userId ? buildMemoryBlock(options.userId) : '';
+  const appendBlock = [memoryBlock, COMPUTE_GUARD_BLOCK].filter(Boolean).join('\n\n').trim();
   sdkOptions.systemPrompt = {
     type: 'preset',
     preset: 'claude_code',  // Required to use CLAUDE.md
-    ...(memoryBlock ? { append: memoryBlock } : {}),
+    ...(appendBlock ? { append: appendBlock } : {}),
   };
 
   // Map setting sources for CLAUDE.md loading
@@ -237,8 +242,17 @@ function getContextWindowForModel(modelName) {
     'opus':                200000,
     'haiku':               200000,
     'opusplan':            200000,
+    'fable':               1000000,
     'sonnet[1m]':          1000000,
     // API format names
+    'claude-fable-5-2':            1000000,
+    'claude-fable-5-1[1m]':        1000000,
+    'claude-fable-5-1':            1000000,
+    'claude-fable-5[1m]':          1000000,
+    'claude-fable-5':              200000,
+    'claude-opus-5':               1000000,
+    'claude-opus-4-8':             200000,
+    'claude-opus-4-7':             200000,
     'claude-opus-4-6':             200000,
     'claude-opus-4-20250918':      200000,
     'claude-sonnet-4-6':           200000,
@@ -259,6 +273,9 @@ function getContextWindowForModel(modelName) {
     // Exact match first
     const exact = MODEL_CONTEXT_WINDOWS[modelName];
     if (exact) return exact;
+    // Any `[1m]` alias the CLI serves (e.g. `opus[1m]`) is a 1M-context
+    // variant, whatever the base name resolves to.
+    if (modelName.endsWith('[1m]')) return 1000000;
     // Prefix match (e.g. 'claude-opus-4-6-20260301' matches 'claude-opus-4-6')
     const prefix = Object.keys(MODEL_CONTEXT_WINDOWS).find(k => modelName.startsWith(k));
     if (prefix) return MODEL_CONTEXT_WINDOWS[prefix];
@@ -556,7 +573,11 @@ async function queryClaudeSDK(command, options = {}, ws) {
 
     // Handle images - save to temp files and modify prompt
     const imageResult = await handleImages(command, options.images, options.cwd);
-    const finalCommand = imageResult.modifiedCommand;
+    // A `/name` for a skill that is not enabled in this project would be an
+    // unknown command to Claude Code; point Claude at the skill file instead.
+    const finalCommand = projectDir
+      ? await rewriteUnlinkedSkillCommand(imageResult.modifiedCommand, projectDir)
+      : imageResult.modifiedCommand;
     tempImagePaths = imageResult.tempImagePaths;
     tempDir = imageResult.tempDir;
 
@@ -579,6 +600,12 @@ async function queryClaudeSDK(command, options = {}, ws) {
           matchesToolPermission(entry, toolName, input)
         );
         if (isAllowed) {
+          return { behavior: 'allow', updatedInput: input };
+        }
+
+        // Reading Dr. Claw's own skill files (reached through project symlinks)
+        // is always safe and should not interrupt the user.
+        if (isBundledSkillRead(toolName, input, { cwd: sdkOptions.cwd })) {
           return { behavior: 'allow', updatedInput: input };
         }
       }
@@ -684,10 +711,13 @@ async function queryClaudeSDK(command, options = {}, ws) {
             mode: sessionMode || 'research'
           });
         } else {
-          console.log('Not sending session-created. sessionId:', sessionId, 'sessionCreatedSent:', sessionCreatedSent);
+          debugLog('claude', 'Not sending session-created. sessionId:', sessionId, 'sessionCreatedSent:', sessionCreatedSent);
         }
       } else {
-        console.log('No session_id in message or already captured. message.session_id:', message.session_id, 'capturedSessionId:', capturedSessionId);
+        // Fires for every message in the stream once the session id is known.
+        // Left unguarded this was thousands of console writes per turn, which
+        // stalls the event loop on a Windows console TTY.
+        debugLog('claude', 'No session_id in message or already captured. message.session_id:', message.session_id, 'capturedSessionId:', capturedSessionId);
       }
 
       // Track usage from assistant messages (per-API-call, not cumulative)

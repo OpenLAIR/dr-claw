@@ -15,7 +15,7 @@ export const authenticatedFetch = (url, options = {}) => {
     defaultHeaders['Authorization'] = `Bearer ${token}`;
   }
 
-  return fetch(url, {
+  return fetchWithNetworkRetry(url, {
     ...options,
     headers: {
       ...defaultHeaders,
@@ -23,6 +23,43 @@ export const authenticatedFetch = (url, options = {}) => {
     },
   });
 };
+
+// Delays before each retry of a GET that failed at the network level.
+export const NETWORK_RETRY_DELAYS_MS = [500, 1500, 3000];
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * fetch() that retries idempotent requests (GET/HEAD) when they fail before
+ * any HTTP response arrives ("TypeError: Failed to fetch"). Right after the
+ * desktop app starts, its local server can drop or refuse a connection while
+ * it is still starting; without a retry the UI kept showing empty panels and
+ * "could not load" errors until the app was restarted. HTTP error statuses and
+ * aborted requests are returned/rethrown as is.
+ */
+export async function fetchWithNetworkRetry(url, init = {}, {
+  delays = NETWORK_RETRY_DELAYS_MS,
+  fetchImpl = (...args) => fetch(...args),
+  wait = sleep,
+} = {}) {
+  const method = String(init.method || 'GET').toUpperCase();
+  const retryable = method === 'GET' || method === 'HEAD';
+
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await fetchImpl(url, init);
+    } catch (error) {
+      const isNetworkError = error instanceof TypeError;
+      if (!retryable || !isNetworkError || init.signal?.aborted || attempt >= delays.length) {
+        throw error;
+      }
+      await wait(delays[attempt]);
+      if (init.signal?.aborted) {
+        throw error;
+      }
+    }
+  }
+}
 
 // API endpoints
 export const api = {
@@ -38,6 +75,11 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, password, notificationEmail, resetExisting }),
+    }),
+    // Desktop app: the per-launch secret goes in a header, never in the URL.
+    desktopSession: (secret) => fetch('/api/auth/desktop-session', {
+      method: 'POST',
+      headers: { 'X-Dr-Claw-Desktop-Token': secret },
     }),
     user: () => authenticatedFetch('/api/auth/user'),
     logout: () => authenticatedFetch('/api/auth/logout', { method: 'POST' }),
@@ -61,6 +103,8 @@ export const api = {
         body: JSON.stringify({ apiKey }),
       }),
   },
+  subscriptionUsage: (refresh = false) =>
+    authenticatedFetch(`/api/subscription-usage${refresh ? '?refresh=1' : ''}`),
   projectTokenUsageSummary: (projects) =>
     authenticatedFetch('/api/projects/token-usage-summary', {
       method: 'POST',
@@ -71,6 +115,9 @@ export const api = {
         })),
       }),
     }),
+  // Full-text search over session messages; titles are matched client-side.
+  searchSessionContent: (query, limit = 50, options = {}) =>
+    authenticatedFetch(`/api/sessions/search?${new URLSearchParams({ q: query, limit: String(limit) })}`, options),
   sessions: (projectName, limit = 5, offset = 0) =>
     authenticatedFetch(`/api/projects/${projectName}/sessions?limit=${limit}&offset=${offset}`),
   projectTags: (projectName, tagType = null) => {
@@ -354,9 +401,26 @@ export const api = {
     authenticatedFetch(`/api/skills/${encodeURIComponent(projectName)}/${encodeURIComponent(skillDirName)}`, {
       method: 'DELETE',
     }),
+  getSkillDefaults: (projectName) =>
+    authenticatedFetch(`/api/skills/defaults${projectName ? `?projectName=${encodeURIComponent(projectName)}` : ''}`),
+  updateSkillDefaults: (body) =>
+    authenticatedFetch('/api/skills/defaults', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  updateProjectSkillOverrides: (projectName, body) =>
+    authenticatedFetch(`/api/skills/project/${encodeURIComponent(projectName)}/overrides`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
   deleteGlobalSkill: (dirPath) =>
     authenticatedFetch('/api/skills/global-skill', {
       method: 'DELETE',
+      body: JSON.stringify({ dirPath }),
+    }),
+  copySkillToUser: (dirPath) =>
+    authenticatedFetch('/api/skills/copy-to-user', {
+      method: 'POST',
       body: JSON.stringify({ dirPath }),
     }),
 
