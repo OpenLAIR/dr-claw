@@ -860,6 +860,8 @@ Dr. Claw now uses the generated **Pipeline Task List** as the execution flow.
 The project includes **100+ skills** under `skills/` to support research tasks (idea exploration, code survey, experiment development/analysis, writing, review, and delivery).
 These skills are discovered by the agent and can be applied as task-level assistance throughout the workflow.
 
+At any stage, ask [managing-obsidian-notes](skills/managing-obsidian-notes/SKILL.md) to save research notes, find a paper summary, or organize a project in your vault. This optional skill uses the [Obsidian desktop CLI](https://obsidian.md/help/cli).
+
 </details>
 
 ## Claude Code Plugin

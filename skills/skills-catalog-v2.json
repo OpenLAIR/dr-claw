@@ -1,7 +1,7 @@
 {
   "generatedAt": "2026-03-24T17:51:17.721Z",
   "schema": "skills-taxonomy-v2",
-  "totalSkills": 121,
+  "totalSkills": 122,
   "skills": [
     {
       "name": "academic-researcher",
@@ -5155,6 +5155,51 @@
         "ds-full-pipeline",
         "inno-pipeline-planner",
         "inno-prepare-resources"
+      ]
+    },
+    {
+      "name": "managing-obsidian-notes",
+      "primaryIntent": "research",
+      "intents": [
+        "research",
+        "writing"
+      ],
+      "capabilities": [
+        "search-retrieval",
+        "research-planning"
+      ],
+      "domains": [
+        "general"
+      ],
+      "keywords": [
+        "obsidian",
+        "notes",
+        "vault",
+        "knowledge-management",
+        "markdown",
+        "wikilinks",
+        "obsidian-cli",
+        "backlinks",
+        "tags",
+        "frontmatter",
+        "project-notes",
+        "managing-obsidian-notes"
+      ],
+      "source": "imported",
+      "status": "verified",
+      "summary": "Use when the user asks to find, read, create, update, organize, archive, delete, or open notes in an Obsidian vault, or to set up Obsidian project indexes and templates.",
+      "legacy": {
+        "dirPath": "managing-obsidian-notes",
+        "skillFile": "skills/managing-obsidian-notes/SKILL.md",
+        "topLevelGroup": "Standalone",
+        "collection": "Knowledge Management",
+        "domain": "General"
+      },
+      "relatedSkills": [
+        "aris-idea-discovery",
+        "academic-researcher",
+        "autoresearch",
+        "ds-full-pipeline"
       ]
     }
   ]

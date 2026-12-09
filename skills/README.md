@@ -23,7 +23,7 @@ Skills read paths from `instance.json` and write logs under each area’s `logs/
 
 ## Skill taxonomy
 
-17 skills organized by pipeline stage. Depth follows natural structure — sub-groups only where real internal phases exist.
+These examples cover the five pipeline stages and skills available across stages. See the [catalog](skills-catalog-v2.json) for the full list.
 
 ```
 skills/
@@ -56,6 +56,9 @@ skills/
 ├─ Promotion
 │  └─ making-academic-presentations         Slides, narration, TTS audio, and demo-video generation
 │
+├─ Knowledge Management
+│  └─ managing-obsidian-notes               Find and edit Obsidian notes, set up project indexes and templates
+│
 └─ Domain-Specific
    └─ bioinformatics-init-analysis          CyTOF / scRNA-seq / flow cytometry pipeline
 ```
@@ -78,6 +81,7 @@ Orchestration ──► Research & Discovery ──► Ideation ──► Experi
 | Experiment | 2 | Two sequential skills (dev → analysis), flat is sufficient |
 | Publication | 3 | Authoring vs Review & Polish are distinct concerns with different triggers |
 | Promotion | 2 | Presentation and dissemination assets are a separate downstream stage |
+| Knowledge Management | 2 | Use [Obsidian notes](managing-obsidian-notes/SKILL.md) on request at any stage with the [desktop CLI](https://obsidian.md/help/cli) enabled. |
 | Domain-Specific | 2 | Extensible bucket; currently one entry |
 
 > **Note:** Folder structure on disk is still flat (`skills/<skill-name>/`). This taxonomy is a logical grouping for documentation and navigation; `stage-skill-map.json` encodes the runtime mapping used by the Pipeline Board.

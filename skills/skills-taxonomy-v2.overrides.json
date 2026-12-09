@@ -131,6 +131,12 @@
     "capabilities": ["visualization-reporting"],
     "domains": ["general"]
   },
+  "managing-obsidian-notes": {
+    "primaryIntent": "research",
+    "intents": ["research", "writing"],
+    "capabilities": ["search-retrieval", "research-planning"],
+    "domains": ["general"]
+  },
   "ml-paper-writing": {
     "primaryIntent": "writing",
     "intents": ["writing", "research"],

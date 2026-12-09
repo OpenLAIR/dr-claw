@@ -847,6 +847,8 @@ Dr. Claw 当前以生成后的 **Pipeline Task List** 作为执行流水线。
 项目内置了 **100+ 个 skills**（位于 `skills/`），用于辅助科研任务，包括 idea 探索、代码调研、实验开发/分析、论文写作、审阅与交付等。
 Agent 会自动发现这些 skills，并在任务执行过程中按需调用。
 
+在任一阶段，你都可以通过 [managing-obsidian-notes](skills/managing-obsidian-notes/SKILL.md) 将研究笔记保存到 Obsidian 仓库、查找论文摘要或整理项目。此可选技能需要启用 [Obsidian 桌面端命令行工具](https://obsidian.md/help/cli)。
+
 </details>
 
 ## Claude Code 插件

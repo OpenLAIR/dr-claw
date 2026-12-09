@@ -1,6 +1,11 @@
 {
   "version": 1,
   "stageOverrides": {
+    "managing-obsidian-notes": {
+      "zh": "类别: 知识管理",
+      "en": "Category: Knowledge Management",
+      "ko": "카테고리: 지식 관리"
+    },
     "inno-prepare-resources": {
       "zh": "阶段: 资源准备",
       "en": "Stage: Resource Prep",

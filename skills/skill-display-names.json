@@ -220,6 +220,16 @@
         "summary": "根据论文制作学术报告幻灯片，可选生成演示视频。"
       }
     },
+    "managing-obsidian-notes": {
+      "en": {
+        "name": "Obsidian notes",
+        "summary": "Find and edit research notes or set up project indexes and templates with the Obsidian CLI."
+      },
+      "zh": {
+        "name": "Obsidian 笔记",
+        "summary": "通过 Obsidian 命令行工具查找和编辑研究笔记，创建项目索引与模板。"
+      }
+    },
     "ml-paper-writing": {
       "zh": {
         "name": "ML 顶会论文写作",
