@@ -6,7 +6,7 @@ import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import { useTranslation } from 'react-i18next';
-import { normalizeInlineCodeFences } from '../../utils/chatFormatting';
+import { normalizeLatexDelimiters } from '../../../../utils/latexNormalizer';
 import LazyLoadBoundary from '../../../LazyLoadBoundary';
 import lazyWithRetry from '../../../../utils/lazyWithRetry';
 
@@ -294,7 +294,7 @@ const markdownComponents = {
 };
 
 export function Markdown({ children, className, onFileOpen }: MarkdownProps) {
-  const content = normalizeInlineCodeFences(String(children ?? ''));
+  const content = useMemo(() => normalizeLatexDelimiters(String(children ?? '')), [children]);
   const remarkPlugins = useMemo(() => [remarkGfm, remarkMath], []);
   const rehypePlugins = useMemo(() => [rehypeKatex], []);
 

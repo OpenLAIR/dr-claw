@@ -107,6 +107,7 @@
     "jsonwebtoken": "^9.0.2",
     "katex": "^0.16.25",
     "lucide-react": "^0.515.0",
+    "mdast-util-from-markdown": "^2.0.3",
     "mermaid": "^11.12.3",
     "mime-types": "^3.0.1",
     "multer": "^2.0.1",
