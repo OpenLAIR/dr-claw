@@ -789,6 +789,7 @@
     "unchanged": "（保持不变）",
     "passwordPlaceholder": "SSH 密码",
     "direct": "直连 GPU",
+    "agentHint": "使用系统 SSH 代理（如 1Password 或 ssh-agent），无需在此保存密钥或密码。",
     "sshKey": "SSH 密钥"
   },
   "slurm": {

@@ -796,6 +796,7 @@
     "unchanged": "(unchanged)",
     "passwordPlaceholder": "SSH password",
     "direct": "Direct GPU",
+    "agentHint": "Use your system SSH agent (such as 1Password or ssh-agent). No key or password is stored here.",
     "sshKey": "SSH Key"
   },
   "slurm": {

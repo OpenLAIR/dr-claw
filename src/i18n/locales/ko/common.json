@@ -789,6 +789,7 @@
     "unchanged": "(변경 없음)",
     "passwordPlaceholder": "SSH 비밀번호",
     "direct": "직접 연결 GPU",
+    "agentHint": "시스템 SSH 에이전트(예: 1Password, ssh-agent)를 사용합니다. 여기에 키나 비밀번호를 저장하지 않습니다.",
     "sshKey": "SSH 키"
   },
   "slurm": {
