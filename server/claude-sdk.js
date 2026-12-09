@@ -26,6 +26,8 @@ import { buildTempAttachmentFilename } from './utils/imageAttachmentFiles.js';
 
 import { createRequestId, waitForToolApproval, resolveToolApproval as resolvePermApproval, matchesToolPermission } from './utils/permissions.js';
 import { buildMemoryBlock } from './utils/memoryPrompt.js';
+import { isBundledSkillRead } from './utils/bundledSkillAccess.js';
+import { rewriteUnlinkedSkillCommand } from './utils/skillExpander.js';
 import { BTW_SYSTEM_PROMPT, buildBtwUserMessage } from './utils/btw.js';
 import { COMPUTE_GUARD_BLOCK } from './utils/computeGuardPrompt.js';
 import { debugLog } from './utils/logger.js';
@@ -98,10 +100,10 @@ function mapCliOptionsToSDK(options = {}) {
     sdkOptions.env = env;
   }
 
-  // Map permission mode
-  if (permissionMode && permissionMode !== 'default') {
-    sdkOptions.permissionMode = permissionMode;
-  }
+  // Map permission mode. Always pass it: since Agent SDK 0.3.322 an omitted
+  // permissionMode is left to Claude Code, so the user's settings defaultMode
+  // (or auto mode) would replace the mode chosen in dr-claw.
+  sdkOptions.permissionMode = permissionMode || 'default';
 
   // Skip the interactive trust/bypass-permissions dialogs that the CLI shows on
   // first launch in a new directory.  These Ink prompts require a TTY and will
@@ -240,8 +242,10 @@ function getContextWindowForModel(modelName) {
     'opus':                200000,
     'haiku':               200000,
     'opusplan':            200000,
+    'fable':               1000000,
     'sonnet[1m]':          1000000,
     // API format names
+    'claude-fable-5-2':            1000000,
     'claude-fable-5-1[1m]':        1000000,
     'claude-fable-5-1':            1000000,
     'claude-fable-5[1m]':          1000000,
@@ -497,7 +501,7 @@ async function loadMcpConfig(cwd) {
  * @param {Object} ws - WebSocket connection
  * @returns {Promise<void>}
  */
-async function queryClaudeSDK(command, options = {}, ws) {
+async function queryClaudeSDK(command, options = {}, ws, releaseTurn) {
   const { sessionId, sessionMode, stageTagKeys, stageTagSource = 'task_context' } = options;
   let capturedSessionId = sessionId;
   let sessionCreatedSent = false;
@@ -569,7 +573,11 @@ async function queryClaudeSDK(command, options = {}, ws) {
 
     // Handle images - save to temp files and modify prompt
     const imageResult = await handleImages(command, options.images, options.cwd);
-    const finalCommand = imageResult.modifiedCommand;
+    // A `/name` for a skill that is not enabled in this project would be an
+    // unknown command to Claude Code; point Claude at the skill file instead.
+    const finalCommand = projectDir
+      ? await rewriteUnlinkedSkillCommand(imageResult.modifiedCommand, projectDir)
+      : imageResult.modifiedCommand;
     tempImagePaths = imageResult.tempImagePaths;
     tempDir = imageResult.tempDir;
 
@@ -592,6 +600,12 @@ async function queryClaudeSDK(command, options = {}, ws) {
           matchesToolPermission(entry, toolName, input)
         );
         if (isAllowed) {
+          return { behavior: 'allow', updatedInput: input };
+        }
+
+        // Reading Dr. Claw's own skill files (reached through project symlinks)
+        // is always safe and should not interrupt the user.
+        if (isBundledSkillRead(toolName, input, { cwd: sdkOptions.cwd })) {
           return { behavior: 'allow', updatedInput: input };
         }
       }
@@ -643,8 +657,7 @@ async function queryClaudeSDK(command, options = {}, ws) {
     // Keep interactive-tool settings local to this subprocess. Mutating the
     // server environment lets concurrent main turns and /btw requests collide.
     sdkOptions.env = {
-      ...process.env,
-      ...sdkOptions.env,
+      ...(sdkOptions.env ?? process.env),
       CLAUDE_CODE_STREAM_CLOSE_TIMEOUT: '300000',
     };
 
@@ -767,9 +780,10 @@ async function queryClaudeSDK(command, options = {}, ws) {
 
     // Keep post-run housekeeping out of the completion critical path so the UI
     // can settle immediately after the model finishes streaming.
+    if (capturedSessionId) removeSession(capturedSessionId);
+    releaseTurn?.();
     const completionTasks = [];
     if (capturedSessionId) {
-      removeSession(capturedSessionId);
       completionTasks.push(flushClaudeSessionIndexReconcile(sessionProjectPath, capturedSessionId));
     }
     completionTasks.push(cleanupTempFiles(tempImagePaths, tempDir));
@@ -810,6 +824,7 @@ async function queryClaudeSDK(command, options = {}, ws) {
       sessionId: capturedSessionId || sessionId || null
     });
 
+    releaseTurn?.();
     const errorTasks = [];
     if (capturedSessionId) {
       errorTasks.push(flushClaudeSessionIndexReconcile(sessionProjectPath, capturedSessionId));

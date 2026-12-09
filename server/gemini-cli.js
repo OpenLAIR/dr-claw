@@ -16,6 +16,7 @@ import { buildGeminiSystemSettingsOverride } from './utils/geminiSystemSettings.
 import { buildMemoryBlock } from './utils/memoryPrompt.js';
 import { COMPUTE_GUARD_BLOCK } from './utils/computeGuardPrompt.js';
 import { expandSkillCommand } from './utils/skillExpander.js';
+import { BUNDLED_SKILLS_DIR, getUserSkillsDir } from './utils/skillRoots.js';
 
 // Use cross-spawn on Windows for better command execution
 const spawnFunction = process.platform === 'win32' ? crossSpawn : spawn;
@@ -542,8 +543,14 @@ async function syncSessionMetadata(sessionId, projectPath, sessionMode = 'resear
  * @param {Object} ws - WebSocket connection
  * @returns {Promise<void>}
  */
-export async function spawnGemini(command, options = {}, ws) {
-  return new Promise(async (resolve, reject) => {
+export async function spawnGemini(command, options = {}, ws, releaseTurn) {
+  // Promise executors ignore rejected async returns. Forward setup errors so
+  // the caller can always release its reservation, even before a child exists.
+  return new Promise((resolve, reject) => {
+    launch(resolve, reject).catch(reject);
+  });
+
+  async function launch(resolve, reject) {
     const { sessionId, projectPath, cwd, model, images, attachments, permissionMode, thinkingMode, toolsSettings, sessionMode, stageTagKeys, stageTagSource = 'task_context', env } = options;
     let capturedSessionId = sessionId;
     let sessionCreatedSent = false;
@@ -624,7 +631,8 @@ export async function spawnGemini(command, options = {}, ws) {
       args.push('--approval-mode', 'yolo');
 
       const includeDirectories = [
-        path.join(process.cwd(), 'skills'),
+        BUNDLED_SKILLS_DIR,
+        getUserSkillsDir(),
         path.join(workingDir, '.agents', 'skills'),
         path.join(workingDir, '.claude', 'skills'),
         path.join(workingDir, '.gemini', 'skills')
@@ -1289,6 +1297,7 @@ export async function spawnGemini(command, options = {}, ws) {
       // Send completion event immediately so the UI can settle
       ws.send({ type: 'gemini-complete', sessionId: finalSessionId, exitCode: code, isNewSession: (!sessionId || sessionId.startsWith('new-session-')) && !!command });
       activeGeminiSessions.delete(finalSessionId);
+      releaseTurn?.();
       // Post-completion housekeeping — runs after the UI receives the completion signal
       if (workingDir && finalSessionId) {
         try {
@@ -1315,7 +1324,7 @@ export async function spawnGemini(command, options = {}, ws) {
       reject(error);
     });
     geminiProcess.stdin.end();
-  });
+  }
 }
 
 export function abortGeminiSession(sessionId) {

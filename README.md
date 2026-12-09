@@ -12,6 +12,9 @@
 <a href="https://openlair.github.io/dr-claw">
 <img src="https://img.shields.io/badge/%F0%9F%8C%90-Homepage-2563EB?style=for-the-badge" alt="Homepage" />
 </a>
+<a href="https://aclanthology.org/2026.emnlp-demos.82/">
+<img src="https://img.shields.io/badge/EMNLP%202026-System%20Demos-1F6FEB?style=for-the-badge" alt="EMNLP 2026 System Demonstrations" />
+</a>
 <a href="https://arxiv.org/abs/2609.00365">
 <img src="https://img.shields.io/badge/arXiv-2609.00365-B31B1B?style=for-the-badge&logo=arxiv&logoColor=white" alt="arXiv" />
 </a>
@@ -105,6 +108,9 @@ Dr. Claw is a general-purpose AI research assistant designed to help researchers
 
 ## What's New
 
+- 🩹 **v1.3.1: New Session fixes** `2026-11-10` — A new session keeps its first message on screen and always starts in Research mode.
+- 🧩 **v1.3.0: Choose Your Skills, Compact Sidebars** `2026-11-06` — Pick which skills are on by default (globally or per project) in a new card-based Skills Library, or choose a preset on first launch. The built-in library is trimmed to 121 working skills, and skills you import now live outside the app so updates keep them. The left sidebar shows one line per project and session and can search inside session messages; the Files panel is a compact tree. The first launch after installing or upgrading also loads reliably now.
+- 🧭 **v1.2.0: Redesigned Research Workbench** `2026-11-05` — A project-centered workspace with a cleaner chat composer and unified controls. The desktop app signs you in automatically, and local models can now run on vLLM and SGLang as well as Ollama. Download it from [GitHub Releases](https://github.com/OpenLAIR/dr-claw/releases/latest).
 - 🎉 **Accepted to EMNLP 2026** `2026-08-22` — Our paper [*Dr. Claw: An AI Scientist Workspace for Vibe Research*](https://arxiv.org/abs/2609.00365) has been accepted to the **[EMNLP 2026](https://2026.emnlp.org/) System Demonstrations** track! Catch the live demo in Budapest, Hungary, October 24–29, 2026.
 - 🧪 **Auto Research Hub** `2026-04-08` — One click to launch fully autonomous research! Pick a tool pack (ARIS, Autoresearch, DeepScientist), hit configure, choose a workflow in Chat — and watch the agent run your entire research pipeline from idea to paper while you sleep.
 - 🖥️ **Desktop App & npx** `2026-04-06` — Dr. Claw now runs as a native desktop app! Grab the `.dmg` / `.exe` from [GitHub Releases](https://github.com/OpenLAIR/dr-claw/releases), or run `npx dr-claw` for zero-setup instant start.
@@ -188,9 +194,26 @@ Dr. Claw is a general-purpose AI research assistant designed to help researchers
 
 ## Quick Start
 
-> **Desktop App (Beta):** Want to skip the setup below? Download the latest `.dmg` (macOS) or `.exe` (Windows) installer from [GitHub Releases](https://github.com/OpenLAIR/dr-claw/releases) and run it directly. The desktop app is currently in beta — for a more stable experience, follow the full installation steps below.
+### Recommended: Desktop App
+
+The easiest way to use Dr. Claw is the desktop app. It runs the server for you, so there is no terminal or browser setup, and it signs you in automatically.
+
+1. Download the installer for your platform from the [latest release](https://github.com/OpenLAIR/dr-claw/releases/latest):
+   - **macOS (Apple Silicon):** `Dr.Claw-<version>-mac-arm64.dmg`
+   - **Windows (x64):** `Dr.Claw-<version>-win-x64.exe`
+2. Install and open it.
+   - **macOS:** drag Dr. Claw into Applications. The app is not yet notarized by Apple, so the first launch may be blocked with a message that the app "is damaged" or "cannot be verified". Run this once in Terminal, then open the app again:
+     ```bash
+     xattr -dr com.apple.quarantine "/Applications/Dr. Claw.app"
+     ```
+   - **Windows:** if SmartScreen shows "Windows protected your PC", click **More info** → **Run anyway**.
+3. Follow the first-run setup to connect at least one agent (Claude Code, Codex or Gemini). You can change this later under **Settings → Agents**.
+
+Intel Macs and Linux are not covered by the installers yet. Use a source install (Option 2) for the latest version; `npx` (Option 1) also works but may install an older release.
 
 ### Prerequisites
+
+These are for Option 1 and Option 2 below. The desktop app bundles its own runtime, so it doesn't need Node.js or build tools.
 
 - [Node.js](https://nodejs.org/) v20 or higher (**v22 LTS recommended**, see `.nvmrc`)
 - At least one of the following CLI tools installed and configured:
@@ -201,7 +224,7 @@ Dr. Claw is a general-purpose AI research assistant designed to help researchers
 
 Cursor agent support is in progress and coming soon.
 
-### Option 1: Run with npx (Recommended)
+### Option 1: Run with npx
 
 No cloning or manual setup required — just run:
 
@@ -217,6 +240,8 @@ dr-claw
 ```
 
 Then open your browser at `http://localhost:3001` to create your account and start using Dr. Claw.
+
+> **Note:** the npm package can lag behind the desktop release. Compare `npm view dr-claw version` with the [latest release](https://github.com/OpenLAIR/dr-claw/releases/latest); if npm is older, use the desktop app or a source install to get the newest features.
 
 ### Option 2: Install from Source (For Development)
 
@@ -359,6 +384,9 @@ If agent web search does not work later, see [Troubleshooting Web Search](#troub
 
 For optional web search and page fetching in Claude sessions without a search API
 key, see [Parallel Search MCP setup](docs/parallel-search-mcp.md).
+
+For local repository navigation and optional entity edits in Claude sessions,
+see [Sem and Weave MCP setup](docs/sem-weave-mcp.md).
 
 To publish research summaries or HTML reports from Claude sessions as shareable
 links without an API key, see [deed.page MCP setup](docs/deed-page-mcp.md).
@@ -954,12 +982,12 @@ For setup help and troubleshooting, see [FAQ](docs/faq.md).
 
 Dr. Claw was previously known as **VibeLab**. For users migrating from VibeLab, we provide a compatibility layer during the transition phase:
 
-- **CLI Alias**: The `vibelab` command is still supported as an alias for `drclaw` but will issue a deprecation warning. It remains available throughout the current major release; removal requires a major release and at least 90 days of advance notice in the release notes. No removal date has been announced.
+- **CLI Alias**: The deprecated `vibelab` command still works. Use `dr-claw` with the npm package and `drclaw` with the Python agent harness.
 - **Python Package**: The `VibeLab` class in the `agent-harness` is deprecated; please use the `DrClaw` class instead.
 - **Session Files**: The CLI now defaults to `~/.drclaw_session.json` but will automatically check for and migrate `~/.vibelab_session.json` if found.
 - **Environment Variables**: `DRCLAW_URL` and `DRCLAW_TOKEN` are preferred, but `VIBELAB_URL` and `VIBELAB_TOKEN` are still supported as fallbacks.
 
-**Timeline**: We plan to remove legacy `vibelab` support in Version 2.0 (estimated Q3 2026). Please update your scripts and integrations as soon as possible.
+**Timeline**: The CLI alias will remain available throughout the current major release. Removal requires a major release and at least 90 days of advance notice in the release notes. No removal date has been announced.
 
 ## License
 
@@ -971,7 +999,40 @@ See [LICENSE](LICENSE) and [NOTICE](NOTICE) for the full license texts and scope
 
 ## Citation
 
-Dr. Claw is described in our paper **[Dr. Claw: An AI Scientist Workspace for Vibe Research](https://arxiv.org/abs/2609.00365)** (arXiv:2609.00365), accepted to **EMNLP 2026 System Demonstrations**. If you find Dr. Claw useful in your research, please cite:
+Dr. Claw is described in our paper **[Dr. Claw: An AI Scientist Workspace for Vibe Research](https://aclanthology.org/2026.emnlp-demos.82/)**, published in **EMNLP 2026 System Demonstrations** ([ACL Anthology](https://aclanthology.org/2026.emnlp-demos.82/) · [arXiv:2609.00365](https://arxiv.org/abs/2609.00365)). Machine-readable citation metadata is available in [`CITATION.cff`](CITATION.cff). If you find Dr. Claw useful in your research, please cite:
+
+```bibtex
+@inproceedings{song-etal-2026-dr,
+    title = "Dr. Claw: An {AI} Scientist Workspace for Vibe Research",
+    author = "Song, Dingjie  and
+      Zhang, Hanrong  and
+      Liu, Dawei  and
+      Liu, Yixin  and
+      Li, Zongxia  and
+      Yuan, Zhengqing  and
+      Zhang, Siqi  and
+      Zou, Henry Peng  and
+      Yan, Zhiling  and
+      Zhang, Yuxuan  and
+      Ye, Yanfang  and
+      Yu, Philip S.  and
+      Sun, Lichao",
+    editor = "Agrawal, Sweta  and
+      Abad, Alberto",
+    booktitle = "Proceedings of the 2026 Conference on Empirical Methods in Natural Language Processing: System Demonstrations",
+    month = oct,
+    year = "2026",
+    address = "Budapest, Hungary",
+    publisher = "Association for Computational Linguistics",
+    url = "https://aclanthology.org/2026.emnlp-demos.82/",
+    doi = "10.18653/2026.emnlp-demos.82",
+    pages = "868--879",
+    ISBN = "979-8-89176-461-3"
+}
+```
+
+<details>
+<summary>arXiv preprint BibTeX</summary>
 
 ```bibtex
 @misc{song2026drclaw,
@@ -986,6 +1047,8 @@ Dr. Claw is described in our paper **[Dr. Claw: An AI Scientist Workspace for Vi
   note          = {Accepted to EMNLP 2026 System Demonstrations},
 }
 ```
+
+</details>
 
 ## Acknowledgments
 

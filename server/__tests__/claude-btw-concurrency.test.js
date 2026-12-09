@@ -4,13 +4,16 @@ vi.mock('@anthropic-ai/claude-agent-sdk', () => ({ query: vi.fn() }));
 vi.mock('../projects.js', () => ({
   encodeProjectPath: p => p, ensureProjectSkillLinks: vi.fn(), reconcileClaudeSessionIndex: vi.fn(),
 }));
+vi.mock('../compute-node.js', () => ({ getActiveNode: () => null }));
 vi.mock('../templates/index.js', () => ({ writeProjectTemplates: vi.fn() }));
 vi.mock('../utils/sessionIndex.js', () => ({
   applyStageTagsToSession: vi.fn(), recordIndexedSession: vi.fn(),
 }));
 
 import { query } from '@anthropic-ai/claude-agent-sdk';
-import { runClaudeBtw } from '../claude-sdk.js';
+import { reconcileClaudeSessionIndex } from '../projects.js';
+import { reserveSessionTurn } from '../utils/sessionTurnLock.js';
+import { queryClaudeSDK, isClaudeSDKSessionActive, runClaudeBtw } from '../claude-sdk.js';
 
 const request = { question: 'Why?', transcript: 'User: hello', cwd: '/tmp' };
 
@@ -65,4 +68,36 @@ it('does not start a query for an already-cancelled request', async () => {
   controller.abort();
   expect(await runClaudeBtw({ ...request, signal: controller.signal })).toEqual({ answer: '' });
   expect(query).not.toHaveBeenCalled();
+});
+
+it('keeps a restricted main-turn environment intact and does not mutate it', async () => {
+  vi.stubEnv('DRCLAW_PRIVATE_TEST', 'server-only');
+  const env = { PATH: '/scoped/bin' };
+  query.mockReturnValue([]);
+  await queryClaudeSDK('hello', { env }, { send() {} });
+  const childEnv = query.mock.calls[0][0].options.env;
+  expect(childEnv.DRCLAW_PRIVATE_TEST).toBeUndefined();
+  expect(childEnv.PATH).toBe('/scoped/bin');
+  expect(childEnv.CLAUDE_CODE_STREAM_CLOSE_TIMEOUT).toBe('300000');
+  expect(env).toEqual({ PATH: '/scoped/bin' });
+});
+
+it('allows the queued Claude turn while the previous turn is indexing', async () => {
+  const sessionId = 'queue-claude';
+  const release = reserveSessionTurn('claude', sessionId);
+  const events = [];
+  let next;
+  query.mockReturnValue([]);
+  reconcileClaudeSessionIndex.mockImplementationOnce(() => {
+    next = reserveSessionTurn('claude', sessionId);
+  });
+  try {
+    await queryClaudeSDK('hello', { sessionId, cwd: '/tmp' }, { send: event => events.push(event) }, release);
+    expect(events.at(-1)?.type).toBe('claude-complete');
+    expect(isClaudeSDKSessionActive(sessionId)).toBeFalsy();
+    expect(next).toBeTypeOf('function');
+  } finally {
+    release();
+    next?.();
+  }
 });

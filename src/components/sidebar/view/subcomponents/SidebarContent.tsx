@@ -1,6 +1,7 @@
 import type { AppTab, Project } from '../../../../types/app';
 import { ScrollArea } from '../../../ui/scroll-area';
 import type { TFunction } from 'i18next';
+import type { Ref } from 'react';
 import type { ReleaseInfo } from '../../../../types/sharedTypes';
 import SidebarFooter from './SidebarFooter';
 import SidebarHeader from './SidebarHeader';
@@ -25,13 +26,14 @@ type SidebarContentProps = {
   onOpenCompute: () => void;
   onCreateProject: () => void;
   onCollapseSidebar: () => void;
+  toggleButtonRef: Ref<HTMLButtonElement>;
   currentVersion: string;
   updateAvailable: boolean;
   releaseInfo: ReleaseInfo | null;
   latestVersion: string | null;
   onShowVersionModal: () => void;
   onShowSettings: () => void;
-  onLogout: () => void;
+  onLogout?: () => void;
   projectListProps: SidebarProjectListProps;
   t: TFunction;
 };
@@ -55,6 +57,7 @@ export default function SidebarContent({
   onOpenCompute,
   onCreateProject,
   onCollapseSidebar,
+  toggleButtonRef,
   currentVersion,
   updateAvailable,
   releaseInfo,
@@ -66,9 +69,8 @@ export default function SidebarContent({
   t,
 }: SidebarContentProps) {
   return (
-    <div
-      className="h-full flex flex-col bg-background/80 backdrop-blur-sm md:select-none w-full"
-      style={{}}
+    <div data-sidebar-content
+      className={`h-full flex flex-col bg-background md:select-none w-full ${isMobile ? 'overflow-y-auto overscroll-contain' : ''}`}
     >
       <SidebarHeader
         isPWA={isPWA}
@@ -89,14 +91,23 @@ export default function SidebarContent({
         onOpenCompute={onOpenCompute}
         onCreateProject={onCreateProject}
         onCollapseSidebar={onCollapseSidebar}
+        toggleButtonRef={toggleButtonRef}
         t={t}
       />
 
-      <ScrollArea className="flex-1 md:px-1.5 md:py-2 overflow-y-auto overscroll-contain">
+      {/* Phones scroll the whole drawer; growing keeps the footer at the
+          bottom when the project list is short. */}
+      <ScrollArea className={isMobile ? 'shrink-0 grow' : 'min-h-0 flex-1 px-1.5 py-2 overflow-y-auto overscroll-contain'}>
         <SidebarProjectList {...projectListProps} />
       </ScrollArea>
 
       <SidebarFooter
+        activeTab={activeTab}
+        onOpenNews={onOpenNews}
+        onOpenSkills={onOpenSkills}
+        onOpenAutoResearch={onOpenAutoResearch}
+        onOpenCompute={onOpenCompute}
+        onOpenTrash={onOpenTrash}
         currentVersion={currentVersion}
         updateAvailable={updateAvailable}
         releaseInfo={releaseInfo}

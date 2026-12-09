@@ -71,6 +71,8 @@ export interface MainContentProps {
   onMenuClick: () => void;
   isLoading: boolean;
   isTrashLoading?: boolean;
+  projectsError?: boolean;
+  onRetryProjects?: () => void;
   onInputFocusChange: (focused: boolean) => void;
   onSessionActive: SessionLifecycleHandler;
   onSessionInactive: SessionLifecycleHandler;
@@ -97,7 +99,7 @@ export interface MainContentProps {
   onNewSessionModeChange?: (mode: SessionMode) => void;
   sessionNavigationSource: SessionNavigationSource;
   onResetNavigationSource: () => void;
-  onNewSession?: (project: Project, mode?: SessionMode) => void;
+  onNewSession?: (project: Project) => void;
 }
 
 export interface MainContentHeaderProps {

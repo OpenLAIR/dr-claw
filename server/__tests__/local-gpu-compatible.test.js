@@ -67,3 +67,25 @@ it('runs discovery → streamed tool call → real local Read → streamed answe
   await expect(pullOllamaModel('http://localhost:8000/proxy/v1', 'some-model')).rejects.toThrow('only supported by Ollama');
   expect(requests.some(r => r.url.endsWith('/api/pull'))).toBe(false);
 });
+
+it('releases a resumed local turn before post-completion indexing', async () => {
+  vi.stubGlobal('fetch', async url => url.endsWith('/models')
+    ? Response.json({ data: [{ id: 'org/fixture-model' }] })
+    : sse([{ content: 'answer' }]));
+  const { queryLocalGPU } = await import('../local-gpu.js');
+  const { reconcileLocalGPUSessionIndex } = await import('../projects.js');
+  const { reserveSessionTurn } = await import('../utils/sessionTurnLock.js');
+  const sessionId = 'local-queue';
+  const release = reserveSessionTurn('local', sessionId);
+  let next;
+  reconcileLocalGPUSessionIndex.mockImplementationOnce(() => {
+    next = reserveSessionTurn('local', sessionId);
+  });
+  try {
+    await queryLocalGPU('question', { sessionId, cwd: tempDir, model: 'org/fixture-model' }, { send() {} }, release);
+    expect(next).toBeTypeOf('function');
+  } finally {
+    release();
+    next?.();
+  }
+});

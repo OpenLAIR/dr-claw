@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { providerForCommand, reserveSessionTurn } from '../sessionTurnLock.js';
+import { providerForCommand, reserveSessionTurn, sessionIdForCommand } from '../sessionTurnLock.js';
 
 it('reserves a session synchronously before asynchronous provider setup', async () => {
   let finish;
@@ -39,4 +39,11 @@ it('uses the same lock for legacy cursor resume and leaves control messages unbl
   expect(providerForCommand('cursor-resume')).toBe(providerForCommand('cursor-command'));
   expect(providerForCommand('abort-session')).toBeUndefined();
   expect(providerForCommand('check-session-status')).toBeUndefined();
+});
+
+it('reserves the id actually resumed by legacy Cursor even with conflicting options', () => {
+  const command = { type: 'cursor-resume', sessionId: 'actual', options: { sessionId: 'other' } };
+  expect(sessionIdForCommand(command)).toBe('actual');
+  expect(sessionIdForCommand({ ...command, type: 'cursor-command' })).toBe('other');
+  expect(sessionIdForCommand({ type: 'claude-command', sessionId: 'legacy' })).toBe('legacy');
 });

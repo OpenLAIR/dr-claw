@@ -42,7 +42,7 @@ import pty from 'node-pty';
 import fetch from 'node-fetch';
 import mime from 'mime-types';
 
-import { getProjects, getTrashedProjects, getSessions, getSessionMessages, renameProject, renameSession, deleteSession, deleteProject, restoreProject, deleteTrashedProject, addProjectManually, extractProjectDirectory, resolveClaudeProjectDirs, clearProjectDirectoryCache, projectsEvents } from './projects.js';
+import { getProjects, getTrashedProjects, getSessions, getSessionMessages, renameProject, renameSession, deleteSession, deleteProject, restoreProject, deleteTrashedProject, addProjectManually, extractProjectDirectory, resolveClaudeProjectDirs, clearProjectDirectoryCache, projectsEvents, warmClaudeProjectIndex, flushClaudeCwdCache, searchSessionContent } from './projects.js';
 import { getProjectTokenUsageSummary } from './project-token-usage.js';
 import { queryClaudeSDK, abortClaudeSDKSession, isClaudeSDKSessionActive, getClaudeSDKSessionStartTime, getActiveClaudeSDKSessions, resolveToolApproval } from './claude-sdk.js';
 import { spawnCursor, abortCursorSession, isCursorSessionActive, getCursorSessionStartTime, getActiveCursorSessions } from './cursor-cli.js';
@@ -64,17 +64,19 @@ import settingsRoutes from './routes/settings.js';
 import agentRoutes from './routes/agent.js';
 import projectsRoutes, { WORKSPACES_ROOT, getWorkspacesRoot, validateWorkspacePath } from './routes/projects.js';
 import cliAuthRoutes from './routes/cli-auth.js';
+import subscriptionUsageRoutes from './routes/subscription-usage.js';
 import userRoutes from './routes/user.js';
 import codexRoutes from './routes/codex.js';
 import skillsRoutes from './routes/skills.js';
 import modelsRoutes from './routes/models.js';
 import telemetryRoutes from './routes/telemetry.js';
 import computeRoutes from './routes/compute.js';
-import newsRoutes from './routes/news.js';
+import newsRoutes, { exposeNewsDataDirToAgents } from './routes/news.js';
 import autoResearchRoutes from './routes/auto-research.js';
 import referencesRoutes from './routes/references.js';
 import quickQaRoutes from './routes/quick-qa.js';
 import { initializeDatabase, sessionDb, tagDb } from './database/db.js';
+import { migrateUserSkillsOutOfBundle } from './utils/skillRoots.js';
 import { validateApiKey, authenticateToken, authenticateWebSocket } from './middleware/auth.js';
 import { IS_PLATFORM } from './constants/config.js';
 import { enqueueTelemetryEvent } from './telemetry.js';
@@ -90,8 +92,9 @@ import {
     setRuntimePortSync,
 } from './utils/runtimePorts.js';
 import { buildCodexTokenUsageFromJsonl } from './utils/sessionTokenUsage.js';
+import { getFileTree } from './utils/fileTree.js';
 import { getNanoDrClawSessionsRoot } from './nanoSessionPaths.js';
-import { reserveSessionTurn, providerForCommand } from './utils/sessionTurnLock.js';
+import { reserveSessionTurn, providerForCommand, sessionIdForCommand } from './utils/sessionTurnLock.js';
 
 // File system watchers for provider project/session folders
 const PROVIDER_WATCH_PATHS = [
@@ -296,6 +299,8 @@ async function setupProjectsWatcher() {
     }
 }
 
+
+exposeNewsDataDirToAgents();
 
 const app = express();
 const server = http.createServer(app);
@@ -519,6 +524,9 @@ app.use('/api/settings', authenticateToken, settingsRoutes);
 
 // CLI Authentication API Routes (protected)
 app.use('/api/cli', authenticateToken, cliAuthRoutes);
+
+// Remaining plan usage per connected agent account (protected)
+app.use('/api/subscription-usage', authenticateToken, subscriptionUsageRoutes);
 
 // User API Routes (protected)
 app.use('/api/user', authenticateToken, userRoutes);
@@ -815,6 +823,34 @@ app.post('/api/projects/token-usage-summary', authenticateToken, async (req, res
     } catch (error) {
         console.error('Error building project token usage summary:', error);
         res.status(500).json({ error: 'Failed to build project token usage summary' });
+    }
+});
+
+// Search the text of every session's messages (titles are matched client-side).
+app.get('/api/sessions/search', authenticateToken, async (req, res) => {
+    const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (query.length < 2) {
+        return res.status(400).json({ error: 'Query must be at least 2 characters' });
+    }
+
+    // Stop reading transcripts once the client has given up on this query.
+    const controller = new AbortController();
+    res.on('close', () => controller.abort());
+
+    try {
+        const result = await searchSessionContent(query, {
+            limit: req.query.limit,
+            userId: req.user?.id,
+            signal: controller.signal,
+        });
+        if (!res.headersSent && !controller.signal.aborted) {
+            res.json(result);
+        }
+    } catch (error) {
+        console.error('[ERROR] Session content search failed:', error.message);
+        if (!res.headersSent) {
+            res.status(500).json({ error: 'Session search failed' });
+        }
     }
 });
 
@@ -1518,6 +1554,16 @@ function trackAgentResponseTelemetry(payload, context = {}) {
 }
 trackAgentResponseTelemetry.streamBuffers = new Map();
 
+const activeSessionChecks = {
+    claude: isClaudeSDKSessionActive,
+    cursor: isCursorSessionActive,
+    codex: isCodexSessionActive,
+    gemini: isGeminiSessionActive,
+    openrouter: isOpenRouterSessionActive,
+    local: isLocalGPUSessionActive,
+    nano: isNanoClaudeCodeSessionActive,
+};
+
 // Handle chat WebSocket connections
 function handleChatConnection(ws, request) {
     console.log('[INFO] Chat WebSocket connected');
@@ -1546,11 +1592,18 @@ function handleChatConnection(ws, request) {
             const data = JSON.parse(message);
             const commandProvider = providerForCommand(data.type);
             if (commandProvider) {
-                releaseTurn = reserveSessionTurn(commandProvider, data.options?.sessionId || data.sessionId);
-                if (!releaseTurn) {
-                    console.log('[WARN] Ignoring concurrent turn for an already pending session.');
+                const sessionId = sessionIdForCommand(data);
+                if (sessionId && activeSessionChecks[commandProvider](sessionId)) {
+                    writer.send({ type: 'session-busy', provider: commandProvider, sessionId });
                     return;
                 }
+                releaseTurn = reserveSessionTurn(commandProvider, sessionId);
+                if (!releaseTurn) {
+                    writer.send({ type: 'session-busy', provider: commandProvider, sessionId });
+                    return;
+                }
+                // Use the same identity for the reservation and the provider call.
+                if (sessionId) data.options = { ...data.options, sessionId };
             }
             console.log(`[DEBUG] Received WebSocket message: ${data.type}`);
             
@@ -1579,14 +1632,7 @@ function handleChatConnection(ws, request) {
                 writer.telemetryContext = { ...telemetryContext, provider: 'claude', telemetryEnabled: commandTelemetryEnabled };
                 writer.setProjectPath(data.options?.projectPath || data.options?.cwd || null);
 
-                // Use Claude Agents SDK
-                const sessionId = data.options?.sessionId || data.sessionId;
-                if (sessionId && isClaudeSDKSessionActive(sessionId)) {
-                    console.log(`[WARN] Session ${sessionId} is already active. Ignoring concurrent request.`);
-                    return;
-                }
-                
-                await queryClaudeSDK(data.command, { ...data.options, env: sessionEnv }, writer).catch(error => {
+                await queryClaudeSDK(data.command, { ...data.options, env: sessionEnv }, writer, releaseTurn).catch(error => {
                     console.error('[ERROR] Claude query error:', error);
                 });
             } else if (data.type === 'cursor-command') {
@@ -1596,11 +1642,6 @@ function handleChatConnection(ws, request) {
                 console.log('🤖 Model:', data.options?.model || 'default');
                 const commandTelemetryEnabled = data.options?.telemetryEnabled !== false;
                 const sessionId = data.options?.sessionId || data.sessionId;
-                
-                if (sessionId && isCursorSessionActive(sessionId)) {
-                    console.log(`[WARN] Cursor session ${sessionId} is already active. Ignoring concurrent request.`);
-                    return;
-                }
                 
                 enqueueConversationTelemetry(
                     {
@@ -1626,11 +1667,6 @@ function handleChatConnection(ws, request) {
                 const commandTelemetryEnabled = data.options?.telemetryEnabled !== false;
                 const sessionId = data.options?.sessionId || data.sessionId;
                 
-                if (sessionId && isCodexSessionActive(sessionId)) {
-                    console.log(`[WARN] Codex session ${sessionId} is already active. Ignoring concurrent request.`);
-                    return;
-                }
-                
                 enqueueConversationTelemetry(
                     {
                         name: 'agent_dialogue_meta',
@@ -1644,7 +1680,7 @@ function handleChatConnection(ws, request) {
                 );
                 writer.telemetryContext = { ...telemetryContext, provider: 'codex', telemetryEnabled: commandTelemetryEnabled };
                 writer.setProjectPath(data.options?.projectPath || data.options?.cwd || null);
-                await queryCodex(data.command, { ...data.options, env: sessionEnv }, writer).catch(error => {
+                await queryCodex(data.command, { ...data.options, env: sessionEnv }, writer, releaseTurn).catch(error => {
                     console.error('[ERROR] Codex query error:', error);
                 });
             } else if (data.type === 'gemini-command') {
@@ -1654,11 +1690,6 @@ function handleChatConnection(ws, request) {
                 console.log('🤖 Model:', data.options?.model || 'default');
                 const commandTelemetryEnabled = data.options?.telemetryEnabled !== false;
                 const sessionId = data.options?.sessionId || data.sessionId;
-                
-                if (sessionId && isGeminiSessionActive(sessionId)) {
-                    console.log(`[WARN] Gemini session ${sessionId} is already active. Ignoring concurrent request.`);
-                    return;
-                }
                 
                 enqueueConversationTelemetry(
                     {
@@ -1673,7 +1704,7 @@ function handleChatConnection(ws, request) {
                 );
                 writer.telemetryContext = { ...telemetryContext, provider: 'gemini', telemetryEnabled: commandTelemetryEnabled };
                 writer.setProjectPath(data.options?.projectPath || data.options?.cwd || null);
-                await spawnGemini(data.command, { ...data.options, env: sessionEnv }, writer).catch(error => {
+                await spawnGemini(data.command, { ...data.options, env: sessionEnv }, writer, releaseTurn).catch(error => {
                     console.error('[ERROR] Gemini spawn error:', error);
                 });
             } else if (data.type === 'openrouter-command') {
@@ -1683,11 +1714,6 @@ function handleChatConnection(ws, request) {
                 console.log('🤖 Model:', data.options?.model || 'default');
                 const commandTelemetryEnabled = data.options?.telemetryEnabled !== false;
                 const sessionId = data.options?.sessionId || data.sessionId;
-
-                if (sessionId && isOpenRouterSessionActive(sessionId)) {
-                    console.log(`[WARN] OpenRouter session ${sessionId} is already active. Ignoring concurrent request.`);
-                    return;
-                }
 
                 enqueueConversationTelemetry(
                     {
@@ -1714,11 +1740,6 @@ function handleChatConnection(ws, request) {
                 const commandTelemetryEnabled = data.options?.telemetryEnabled !== false;
                 const sessionId = data.options?.sessionId || data.sessionId;
 
-                if (sessionId && isLocalGPUSessionActive(sessionId)) {
-                    console.log(`[WARN] Local GPU session ${sessionId} is already active. Ignoring concurrent request.`);
-                    return;
-                }
-
                 enqueueConversationTelemetry(
                     {
                         name: 'agent_dialogue_meta',
@@ -1732,7 +1753,7 @@ function handleChatConnection(ws, request) {
                 );
                 writer.telemetryContext = { ...telemetryContext, provider: 'local', telemetryEnabled: commandTelemetryEnabled };
                 writer.setProjectPath(data.options?.projectPath || data.options?.cwd || null);
-                await queryLocalGPU(data.command, { ...data.options, env: sessionEnv }, writer).catch(error => {
+                await queryLocalGPU(data.command, { ...data.options, env: sessionEnv }, writer, releaseTurn).catch(error => {
                     console.error('[ERROR] Local GPU query error:', error);
                 });
             } else if (data.type === 'nano-command') {
@@ -1742,11 +1763,6 @@ function handleChatConnection(ws, request) {
                 console.log('🤖 Model:', data.options?.model || 'default');
                 const commandTelemetryEnabled = data.options?.telemetryEnabled !== false;
                 const sessionId = data.options?.sessionId || data.sessionId;
-
-                if (sessionId && isNanoClaudeCodeSessionActive(sessionId)) {
-                    console.log(`[WARN] Nano Claude Code session ${sessionId} is already active. Ignoring concurrent request.`);
-                    return;
-                }
 
                 enqueueConversationTelemetry(
                     {
@@ -1767,13 +1783,6 @@ function handleChatConnection(ws, request) {
             } else if (data.type === 'cursor-resume') {
                 // Backward compatibility: treat as cursor-command with resume and no prompt
                 console.log('[DEBUG] Cursor resume session (compat):', data.sessionId);
-                const sessionId = data.sessionId;
-                
-                if (sessionId && isCursorSessionActive(sessionId)) {
-                    console.log(`[WARN] Cursor session ${sessionId} is already active. Ignoring concurrent request.`);
-                    return;
-                }
-                
                 await spawnCursor('', {
                     sessionId: data.sessionId,
                     resume: true,
@@ -2861,7 +2870,7 @@ app.get('/api/projects/:projectName/sessions/:sessionId/token-usage', authentica
     }
 
     // Locate the session JSONL among the CLI session directories for this project
-    const projectDirs = await resolveClaudeProjectDirs(projectName, projectPath);
+    const projectDirs = await resolveClaudeProjectDirs(projectName, projectPath, { sessionId: safeSessionId });
 
     let fileContent = null;
     for (const projectDir of projectDirs) {
@@ -2918,6 +2927,7 @@ app.get('/api/projects/:projectName/sessions/:sessionId/token-usage', authentica
 
     // Determine context window from model name
     const MODEL_CONTEXT_WINDOWS = {
+      'claude-fable-5-2':    1000000,
       'claude-fable-5-1[1m]': 1000000,
       'claude-fable-5-1':    1000000,
       'claude-fable-5[1m]':  1000000,
@@ -3021,13 +3031,6 @@ app.use((err, req, res, next) => {
 });
 
 // Helper function to convert permissions to rwx format
-function permToRwx(perm) {
-    const r = perm & 4 ? 'r' : '-';
-    const w = perm & 2 ? 'w' : '-';
-    const x = perm & 1 ? 'x' : '-';
-    return r + w + x;
-}
-
 async function findAllFilesInProject(projectRoot, fileName, maxDepth = 10) {
     const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build']);
     const results = [];
@@ -3132,96 +3135,6 @@ async function resolveProjectFilePath(projectRoot, inputPath) {
     return { resolved: direct };
 }
 
-async function getFileTree(dirPath, maxDepth = 3, currentDepth = 0, showHidden = true, isBrowsing = false) {
-    // Using fsPromises from import
-    const items = [];
-
-    try {
-        const entries = await fsPromises.readdir(dirPath, { withFileTypes: true });
-
-        for (const entry of entries) {
-            // Debug: log all entries including hidden files
-            if (!showHidden && entry.name.startsWith('.')) continue;
-
-            // Skip heavy build directories and VCS directories unless we are browsing
-            if (!isBrowsing && (
-                entry.name === 'node_modules' ||
-                entry.name === 'dist' ||
-                entry.name === 'build' ||
-                entry.name === '.git' ||
-                entry.name === '.svn' ||
-                entry.name === '.hg'
-            )) continue;
-
-            const itemPath = path.join(dirPath, entry.name);
-            let isDirectory = entry.isDirectory();
-
-            // Resolve symlinked directories (e.g. .claude/skills/*) as directories.
-            if (!isDirectory && entry.isSymbolicLink()) {
-                try {
-                    const targetStats = await fsPromises.stat(itemPath);
-                    isDirectory = targetStats.isDirectory();
-                } catch (_) {
-                    // Broken symlink or inaccessible target; keep as file.
-                }
-            }
-
-            const item = {
-                name: entry.name,
-                path: itemPath,
-                type: isDirectory ? 'directory' : 'file'
-            };
-
-            // Get file stats for additional metadata
-            try {
-                const stats = await fsPromises.stat(itemPath);
-                item.size = stats.size;
-                item.modified = stats.mtime.toISOString();
-
-                // Convert permissions to rwx format
-                const mode = stats.mode;
-                const ownerPerm = (mode >> 6) & 7;
-                const groupPerm = (mode >> 3) & 7;
-                const otherPerm = mode & 7;
-                item.permissions = ((mode >> 6) & 7).toString() + ((mode >> 3) & 7).toString() + (mode & 7).toString();
-                item.permissionsRwx = permToRwx(ownerPerm) + permToRwx(groupPerm) + permToRwx(otherPerm);
-            } catch (statError) {
-                // If stat fails, provide default values
-                item.size = 0;
-                item.modified = null;
-                item.permissions = '000';
-                item.permissionsRwx = '---------';
-            }
-
-            if (isDirectory && currentDepth < maxDepth) {
-                // Recursively get subdirectories but limit depth
-                try {
-                    // Check if we can access the directory before trying to read it
-                    await fsPromises.access(item.path, fs.constants.R_OK);
-                    item.children = await getFileTree(item.path, maxDepth, currentDepth + 1, showHidden);
-                } catch (e) {
-                    // Silently skip directories we can't access (permission denied, etc.)
-                    item.children = [];
-                }
-            }
-
-            items.push(item);
-        }
-    } catch (error) {
-        // Only log non-permission errors to avoid spam
-        if (error.code !== 'EACCES' && error.code !== 'EPERM') {
-            console.error('Error reading directory:', error);
-        }
-    }
-
-    return items.sort((a, b) => {
-        if (a.type !== b.type) {
-            return a.type === 'directory' ? -1 : 1;
-        }
-        return a.name.localeCompare(b.name);
-    });
-}
-
 const REQUESTED_PORT = parsePortNumber(process.env.PORT, DEFAULT_BACKEND_PORT);
 const REQUESTED_VITE_PORT = parsePortNumber(process.env.VITE_PORT, DEFAULT_FRONTEND_PORT);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -3234,6 +3147,14 @@ async function startServer() {
     try {
         // Initialize authentication database
         await initializeDatabase();
+
+        // Move skills the user added to the bundled skills/ directory (which is
+        // replaced on app updates) into the user skills directory.
+        try {
+            await migrateUserSkillsOutOfBundle();
+        } catch (error) {
+            console.warn('[skills] User skill migration failed:', error.message);
+        }
 
         // Check if running in production mode (dist folder exists)
         const distIndexPath = path.join(__dirname, '../dist/index.html');
@@ -3292,6 +3213,10 @@ async function startServer() {
         projectsEvents.on('projects-changed', (detail) => {
             scheduleProjectsBroadcast?.('discovery', null, detail?.reason || 'discovery', null);
         });
+
+        // Index Claude transcript directories now, off the request path, so the
+        // first session the UI opens after a launch does not wait for it.
+        void warmClaudeProjectIndex();
     } catch (error) {
         console.error('[ERROR] Failed to start server:', error);
         process.exit(1);
@@ -3325,7 +3250,11 @@ function gracefulShutdown(signal) {
         wss.close();
     } catch {}
 
-    server.close(() => process.exit(0));
+    // Save the Claude transcript statistics gathered so far, so the next
+    // launch resumes them instead of re-reading the history.
+    server.close(() => {
+        flushClaudeCwdCache().catch(() => {}).finally(() => process.exit(0));
+    });
 }
 
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));

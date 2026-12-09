@@ -11,6 +11,11 @@ export function providerForCommand(type) {
   return commandProviders.get(type);
 }
 
+export function sessionIdForCommand(data) {
+  // The legacy resume command takes its ID from the top-level payload.
+  return data.type === 'cursor-resume' ? data.sessionId : data.options?.sessionId || data.sessionId;
+}
+
 export function reserveSessionTurn(provider, sessionId) {
   // New sessions have independent identities and must be allowed in parallel.
   if (!sessionId) return () => {};

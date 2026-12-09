@@ -17,7 +17,7 @@ import { Codex } from '@openai/codex-sdk';
 import { promises as fs } from 'fs';
 import path from 'path';
 import os from 'os';
-import { encodeProjectPath, reconcileCodexSessionIndex } from './projects.js';
+import { encodeProjectPath, ensureProjectSkillLinks, reconcileCodexSessionIndex } from './projects.js';
 import { sessionDb } from './database/db.js';
 import { applyStageTagsToSession, recordIndexedSession } from './utils/sessionIndex.js';
 import { classifyError, classifySDKError } from '../shared/errorClassifier.js';
@@ -243,9 +243,12 @@ function mapPermissionModeToCodexOptions(permissionMode) {
       };
     case 'default':
     default:
+      // codex-cli >= 0.164 rejects `untrusted` ("no longer supported");
+      // `on-request` is its successor and is accepted by older CLIs too.
+      // The workspace-write sandbox still confines what runs without approval.
       return {
         sandboxMode: 'workspace-write',
-        approvalPolicy: 'untrusted'
+        approvalPolicy: 'on-request'
       };
   }
 }
@@ -352,7 +355,7 @@ async function cleanupCodexTempFiles(tempImagePaths, tempDir) {
  * @param {object} options - Options including cwd, sessionId, model, permissionMode, modelReasoningEffort
  * @param {WebSocket|object} ws - WebSocket connection or response writer
  */
-export async function queryCodex(command, options = {}, ws) {
+export async function queryCodex(command, options = {}, ws, releaseTurn) {
   const {
     sessionId,
     cwd,
@@ -373,12 +376,28 @@ export async function queryCodex(command, options = {}, ws) {
   // the request. Hand the SDK an ASCII symlink while keeping the real path for
   // dr-claw's own indexing/tags. ASCII paths are returned unchanged.
   const codexWorkingDirectory = await resolveCodexWorkingDirectory(workingDirectory);
+
+  // Keep the project's skill links in step with the enabled set before the
+  // turn, as the Claude path does. Never for the server's own cwd.
+  if (cwd || projectPath) {
+    try {
+      await ensureProjectSkillLinks(workingDirectory);
+    } catch (err) {
+      console.warn('[codex] Failed to update project skill links:', err.message);
+    }
+  }
   const { sandboxMode, approvalPolicy } = mapPermissionModeToCodexOptions(permissionMode);
 
   let codex;
   let thread;
   let currentSessionId = sessionId || null;
   let provisionalSessionId = null;
+  let turnSession;
+  // Keep this turn's own record. Its cleanup can outlive the next turn.
+  const finishTurn = () => {
+    if (turnSession?.status === 'running') turnSession.status = 'completed';
+    releaseTurn?.();
+  };
   const abortController = new AbortController();
   let tempImagePaths = [];
   let tempDir = null;
@@ -395,7 +414,15 @@ export async function queryCodex(command, options = {}, ws) {
     }
 
     // Initialize Codex SDK
-    codex = new Codex(env ? { env } : undefined);
+    // CODEX_CLI_PATH points every Codex call at one explicit binary (see
+    // server/utils/codexCli.js); model discovery already honours it, so the
+    // chat turn must too, or the picker can offer models this binary rejects.
+    const codexPathOverride = String(env?.CODEX_CLI_PATH || process.env.CODEX_CLI_PATH || '').trim();
+    const codexOptions = {
+      ...(env ? { env } : {}),
+      ...(codexPathOverride ? { codexPathOverride } : {}),
+    };
+    codex = new Codex(Object.keys(codexOptions).length > 0 ? codexOptions : undefined);
 
     // Thread options with sandbox and approval settings
     const threadOptions = {
@@ -415,13 +442,14 @@ export async function queryCodex(command, options = {}, ws) {
     }
 
     provisionalSessionId = currentSessionId || `codex-${Date.now()}`;
-    activeCodexSessions.set(provisionalSessionId, {
+    turnSession = {
       thread,
       codex,
       status: 'running',
       abortController,
       startTime: Date.now()
-    });
+    };
+    activeCodexSessions.set(provisionalSessionId, turnSession);
 
     const publishSessionId = (resolvedSessionId) => {
       if (!resolvedSessionId || resolvedSessionId === currentSessionId) {
@@ -587,7 +615,8 @@ export async function queryCodex(command, options = {}, ws) {
 
     const actualSessionId = thread.id || currentSessionId || provisionalSessionId;
 
-    // Send completion event immediately so the UI can settle
+    // Once the UI sees completion it can immediately dispatch a queued turn.
+    finishTurn();
     sendMessage(ws, {
       type: 'codex-complete',
       sessionId: currentSessionId,
@@ -632,16 +661,8 @@ export async function queryCodex(command, options = {}, ws) {
     }
 
   } finally {
+    finishTurn();
     await cleanupCodexTempFiles(tempImagePaths, tempDir);
-
-    // Update session status
-    const finalSessionId = currentSessionId || provisionalSessionId;
-    if (finalSessionId) {
-      const session = activeCodexSessions.get(finalSessionId);
-      if (session) {
-        session.status = session.status === 'aborted' ? 'aborted' : 'completed';
-      }
-    }
   }
 }
 

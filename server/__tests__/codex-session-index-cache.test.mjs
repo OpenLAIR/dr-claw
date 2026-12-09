@@ -263,6 +263,15 @@ describe('Codex session index caching', () => {
     expect(fsSync.existsSync(target)).toBe(false);
   });
 
+  it('accepts a complete metadata record at EOF without a trailing newline', async () => {
+    const sessionFile = await writeRollout({ sessionId: 'meta-only', cwd: projectRoot });
+    await writeFile(sessionFile, JSON.stringify({ type: 'session_meta', payload: { id: 'meta-only', cwd: projectRoot } }));
+    const { deleteCodexSession } = await loadProjects();
+
+    await deleteCodexSession('meta-only');
+    expect(fsSync.existsSync(sessionFile)).toBe(false);
+  });
+
   it('stops reading after the header instead of streaming a large transcript', async () => {
     const sessionFile = await writeRollout({ sessionId: 'large-header', cwd: projectRoot });
     await appendFile(sessionFile, (JSON.stringify({ type: 'body', data: 'x'.repeat(100) }) + '\n').repeat(20_000));

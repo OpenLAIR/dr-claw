@@ -67,6 +67,7 @@ import sqlite3 from 'sqlite3';
 import { open } from 'sqlite';
 import os from 'os';
 import { stripInternalContextPrefix } from './utils/sessionFormatting.js';
+import { matchMessages, scanJsonlTranscript, tokenizeSearchQuery } from './utils/sessionContentSearch.js';
 import {
   buildToolResultMessage,
   buildToolUseMessage,
@@ -86,7 +87,11 @@ import {
 } from './utils/sessionMode.js';
 import { resolveNanoSessionAbsPath, safeNanoSessionFilename } from './nanoSessionPaths.js';
 import { readJsonlLinesFrom } from './utils/jsonlTailReader.js';
+import { createClaudeCwdFoldCache } from './utils/claudeCwdFoldCache.js';
 import { EventEmitter } from 'events';
+import { syncProjectSkillLinks } from './utils/skillLinks.js';
+import { BUNDLED_SKILLS_DIR, collectAllSkillDirs, getUserSkillsDir } from './utils/skillRoots.js';
+import { readSkillManifest, resolveProjectSkillStates } from './utils/skillDefaults.js';
 
 /**
  * Emitted when a background discovery pass changes the project set, so the
@@ -96,7 +101,7 @@ import { EventEmitter } from 'events';
 const projectsEvents = new EventEmitter();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DRCLAW_SKILLS_DIR = path.join(__dirname, '..', 'skills');
+const DRCLAW_SKILLS_DIR = BUNDLED_SKILLS_DIR;
 const PROJECT_SKILL_FOLDERS = ['.claude', '.agents', '.cursor', '.gemini'];
 const PROJECT_PIPELINE_FOLDERS = ['Survey', 'Ideation', 'Experiment', 'Publication', 'Promotion'];
 const LEGACY_DEFAULT_WORKSPACES_ROOT = path.join(os.homedir(), 'vibelab');
@@ -255,6 +260,77 @@ async function bootstrapProjectsIndexFromLegacySources(config, projectDb, userId
   }
 
   return seededCount;
+}
+
+const _bootstrapInFlightByUser = new Map(); // userKey -> Promise
+
+function getIndexedProjectsSignature(projectDb, userId) {
+  return JSON.stringify(projectDb.getAllProjects(userId || null).map((project) => [
+    project.id,
+    project.path,
+    project.display_name,
+    project.metadata ?? null,
+  ]));
+}
+
+// Run the legacy-source bootstrap at most once at a time per user. Resolves
+// when it has finished (never rejects) and emits 'projects-changed' when it
+// changed the indexed projects, so a caller that did not wait still sees them.
+function scheduleLegacyBootstrap(config, projectDb, userId = null, visibleWorkspaceRoots = []) {
+  const userKey = userId || '__anonymous__';
+  const inFlight = _bootstrapInFlightByUser.get(userKey);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  let before = null;
+  try {
+    before = getIndexedProjectsSignature(projectDb, userId);
+  } catch (_) {}
+
+  const pending = bootstrapProjectsIndexFromLegacySources(config, projectDb, userId, visibleWorkspaceRoots)
+    .then(() => {
+      _lastBootstrapByUser.set(userKey, Date.now());
+      let after = null;
+      try {
+        after = getIndexedProjectsSignature(projectDb, userId);
+      } catch (_) {}
+      if (before !== after) {
+        projectsEvents.emit('projects-changed', { reason: 'legacy-bootstrap' });
+      }
+    })
+    .catch((error) => {
+      console.warn('[projects] Legacy project bootstrap failed:', error.message);
+    })
+    .finally(() => {
+      _bootstrapInFlightByUser.delete(userKey);
+    });
+
+  _bootstrapInFlightByUser.set(userKey, pending);
+  return pending;
+}
+
+/**
+ * Build the Claude transcript directory index in the background right after
+ * the server starts, so the first session-message request after a launch does
+ * not have to wait for it.
+ */
+function warmClaudeProjectIndex() {
+  if (claudeDirIndexPromise) {
+    return claudeDirIndexPromise.then(() => {}, () => {});
+  }
+  const startedAt = Date.now();
+  return ensureClaudeDirIndex().then((index) => {
+    const { reused, resumed, rescanned } = getClaudeCwdFoldCache().stats;
+    console.log(`[projects] Indexed Claude transcript directories for ${index.size} paths in ${Date.now() - startedAt} ms (files reused ${reused}, resumed ${resumed}, read in full ${rescanned})`);
+  }, (error) => {
+    console.warn('[projects] Could not index Claude transcript directories:', error.message);
+  });
+}
+
+/** Persist pending Claude cwd statistics; called on shutdown. */
+function flushClaudeCwdCache() {
+  return claudeCwdFoldCache ? claudeCwdFoldCache.flush() : Promise.resolve();
 }
 
 function collectCodexProjectCandidates(sessionsByProject = new Map()) {
@@ -610,12 +686,37 @@ async function detectTaskMasterFolder(projectPath) {
 // Cache for extracted project directories
 const projectDirectoryCache = new Map();
 
+let claudeCwdFoldCache = null;
+
+function getClaudeCwdFoldCache() {
+  if (!claudeCwdFoldCache) {
+    claudeCwdFoldCache = createClaudeCwdFoldCache({
+      cacheFile: path.join(os.homedir(), '.dr-claw', 'cache', 'claude-project-cwds.json'),
+    });
+  }
+  return claudeCwdFoldCache;
+}
+
 // Reverse index of Claude CLI session directories: real project path -> dir names
 // under ~/.claude/projects. Built lazily, invalidated together with the directory cache.
 let claudeDirIndexPromise = null;
+let claudeDirIndexReady = false;
+
+function ensureClaudeDirIndex() {
+  if (!claudeDirIndexPromise) {
+    const pending = buildClaudeDirIndex();
+    claudeDirIndexPromise = pending;
+    claudeDirIndexReady = false;
+    pending.then(() => {
+      if (claudeDirIndexPromise === pending) claudeDirIndexReady = true;
+    }, () => {});
+  }
+  return claudeDirIndexPromise;
+}
 
 function invalidateClaudeDirIndex() {
   claudeDirIndexPromise = null;
+  claudeDirIndexReady = false;
 }
 
 // Clear cache when needed (called when project files change)
@@ -906,11 +1007,26 @@ async function generateDisplayName(projectName, actualProjectDir = null) {
 }
 
 // Extract the actual project directory from JSONL sessions (with caching)
+// Concurrent callers for the same project share one scan instead of each
+// reading the project's transcripts (startup fires several such requests).
+const projectDirectoryInFlight = new Map();
+
 async function extractProjectDirectory(projectName) {
-  // Check cache first
   if (projectDirectoryCache.has(projectName)) {
     return projectDirectoryCache.get(projectName);
   }
+  const inFlight = projectDirectoryInFlight.get(projectName);
+  if (inFlight) {
+    return inFlight;
+  }
+  const pending = computeProjectDirectory(projectName).finally(() => {
+    projectDirectoryInFlight.delete(projectName);
+  });
+  projectDirectoryInFlight.set(projectName, pending);
+  return pending;
+}
+
+async function computeProjectDirectory(projectName) {
 
   // Check project config for originalPath (manually added projects via UI or platform)
   // This handles projects with dashes in their directory names correctly
@@ -922,7 +1038,7 @@ async function extractProjectDirectory(projectName) {
   }
 
   const projectDir = path.join(os.homedir(), '.claude', 'projects', projectName);
-  const cwdCounts = new Map();
+  let cwdCounts = new Map();
   let latestTimestamp = 0;
   let latestCwd = null;
   let extractedPath;
@@ -939,37 +1055,13 @@ async function extractProjectDirectory(projectName) {
       const decoded = projectName.replace(/-/g, '/');
       extractedPath = decoded === '/' ? os.homedir() : decoded;
     } else {
-      // Process all JSONL files to collect cwd values
-      for (const file of jsonlFiles) {
-        const jsonlFile = path.join(projectDir, file);
-        const fileStream = fsSync.createReadStream(jsonlFile);
-        const rl = readline.createInterface({
-          input: fileStream,
-          crlfDelay: Infinity
-        });
-
-        for await (const line of rl) {
-          if (line.trim()) {
-            try {
-              const entry = JSON.parse(line);
-
-              if (entry.cwd) {
-                // Count occurrences of each cwd
-                cwdCounts.set(entry.cwd, (cwdCounts.get(entry.cwd) || 0) + 1);
-
-                // Track the most recent cwd
-                const timestamp = new Date(entry.timestamp || 0).getTime();
-                if (timestamp > latestTimestamp) {
-                  latestTimestamp = timestamp;
-                  latestCwd = entry.cwd;
-                }
-              }
-            } catch (parseError) {
-              // Skip malformed lines
-            }
-          }
-        }
-      }
+      // Collect cwd values from all JSONL files. The per-file statistics are
+      // cached on disk and resumed incrementally (transcripts are append-only),
+      // so a cold server start no longer re-reads the whole Claude history.
+      const merged = await getClaudeCwdFoldCache().foldDirectory(projectDir, jsonlFiles);
+      cwdCounts = merged.counts;
+      latestTimestamp = merged.latestTimestamp;
+      latestCwd = merged.latestCwd;
 
       // Determine the best cwd to use
       if (cwdCounts.size === 0) {
@@ -1040,11 +1132,14 @@ async function buildClaudeDirIndex() {
     return index;
   }
 
-  for (const entry of entries) {
-    if (!entry.isDirectory()) {
-      continue;
-    }
-    const resolvedPath = await extractProjectDirectory(entry.name).catch(() => null);
+  const directories = entries.filter((entry) => entry.isDirectory());
+  // Resolve a few directories at a time (I/O bound); results are applied in
+  // listing order so the index stays deterministic.
+  const resolvedPaths = await mapWithConcurrency(directories, 4, (entry) =>
+    extractProjectDirectory(entry.name).catch(() => null));
+
+  for (const [i, entry] of directories.entries()) {
+    const resolvedPath = resolvedPaths[i];
     if (!resolvedPath) {
       continue;
     }
@@ -1063,7 +1158,12 @@ async function buildClaudeDirIndex() {
 // we discover directories by the cwd recorded inside their jsonl files. Returns
 // absolute paths; may be empty (no sessions yet) or contain several directories
 // (historic encodings of the same path).
-async function resolveClaudeProjectDirs(projectName, projectPath = null) {
+//
+// `options.sessionId`: callers that read a single session pass its id. While the
+// index is still being built (the first launch after an upgrade reads the whole
+// Claude history once), such a read does not wait for it when the session's
+// transcript is in the project's own same-name directory.
+async function resolveClaudeProjectDirs(projectName, projectPath = null, options = {}) {
   const claudeProjectsRoot = path.join(os.homedir(), '.claude', 'projects');
   const dirNames = new Set();
 
@@ -1073,13 +1173,16 @@ async function resolveClaudeProjectDirs(projectName, projectPath = null) {
     dirNames.add(projectName);
   }
 
+  if (options.sessionId && /^[A-Za-z0-9_-]+$/.test(options.sessionId) && dirNames.size > 0 && !claudeDirIndexReady
+    && await pathExists(path.join(claudeProjectsRoot, projectName, `${options.sessionId}.jsonl`))) {
+    ensureClaudeDirIndex();
+    return [path.join(claudeProjectsRoot, projectName)];
+  }
+
   const resolvedPath = projectPath
     || (projectName ? await extractProjectDirectory(projectName).catch(() => null) : null);
   if (resolvedPath) {
-    if (!claudeDirIndexPromise) {
-      claudeDirIndexPromise = buildClaudeDirIndex();
-    }
-    const index = await claudeDirIndexPromise;
+    const index = await ensureClaudeDirIndex();
     for (const dirName of index.get(path.resolve(resolvedPath)) || []) {
       dirNames.add(dirName);
     }
@@ -1461,13 +1564,15 @@ async function getProjects(userId, progressCallback = null) {
   const now = Date.now();
   const userKey = userId || '__anonymous__';
   if (now - (_lastBootstrapByUser.get(userKey) || 0) > BOOTSTRAP_STALENESS_MS) {
-    await bootstrapProjectsIndexFromLegacySources(
-      config,
-      projectDb,
-      userId || null,
-      visibleWorkspaceRoots,
-    );
-    _lastBootstrapByUser.set(userKey, now);
+    if (projectDb.getAllProjects(userId || null).length > 0) {
+      // The project database already has this user's projects (every launch
+      // after the first), so answer from it now and let the scan publish what
+      // it adds through 'projects-changed'. On a fresh database there is
+      // nothing to show yet, so that first call still waits for the scan.
+      scheduleLegacyBootstrap(config, projectDb, userId || null, visibleWorkspaceRoots);
+    } else {
+      await scheduleLegacyBootstrap(config, projectDb, userId || null, visibleWorkspaceRoots);
+    }
   }
   // Fire-and-forget: the response is built from the project database, so it must
   // not wait on a filesystem walk of ~/.codex/sessions.
@@ -2439,7 +2544,7 @@ async function getSessionMessages(projectName, sessionId, limit = null, offset =
     }
   }
 
-  const projectDirs = await resolveClaudeProjectDirs(projectName);
+  const projectDirs = await resolveClaudeProjectDirs(projectName, null, { sessionId });
 
   try {
     const jsonlFilePaths = [];
@@ -3045,123 +3150,12 @@ async function deleteTrashedProject(projectName, mode = 'logical', userId = null
 }
 
 /**
- * Create .claude, .agents, .cursor and their skills subdirs in the project,
- * and symlink each Dr. Claw skill directory into those skills subdirs.
- * Also creates pipeline folders: Survey, Ideation, Experiment, Publication, Promotion.
+ * Create the pipeline folders, instance.json and agent templates in a project,
+ * then link the skills enabled for it into .claude, .agents, .cursor and
+ * .gemini skills subdirs (see utils/skillDefaults.js). Runs before every agent
+ * turn, so changes to the enabled set apply on the next turn.
  * Failures are logged but do not throw (project add still succeeds).
  */
-async function collectSkillDirs(baseDir) {
-  const results = []; // { name, absolutePath }
-
-  async function walk(dir) {
-    const entries = await fs.readdir(dir, { withFileTypes: true });
-    const hasSkillMd = entries.some(e => e.isFile() && e.name === 'SKILL.md');
-    if (hasSkillMd) {
-      results.push({ name: path.basename(dir), absolutePath: dir });
-      return; // Don't recurse deeper into a skill directory
-    }
-    for (const entry of entries) {
-      if (entry.isDirectory() && !entry.name.startsWith('.')) {
-        await walk(path.join(dir, entry.name));
-      }
-    }
-  }
-
-  await walk(baseDir);
-  return results;
-}
-
-/**
- * Load the set of core (platform-native) skill names from skill-tag-mapping.json.
- * Returns a Set of skill directory names that are considered "core pipeline" skills.
- */
-function getCoreSkillNames() {
-  try {
-    const mappingPath = path.join(DRCLAW_SKILLS_DIR, 'skill-tag-mapping.json');
-    const raw = fsSync.readFileSync(mappingPath, 'utf8');
-    const mapping = JSON.parse(raw);
-    const names = new Set(mapping.platformNativeSkills || []);
-    // inno-pipeline-planner is always core but not in platformNativeSkills
-    names.add('inno-pipeline-planner');
-    // bioinformatics-init-analysis resolves to dir name 'init-analysis' via collectSkillDirs
-    names.add('init-analysis');
-    return names;
-  } catch {
-    return new Set();
-  }
-}
-
-/**
- * Generate a compact skills-index.md for the .agents/skills/ directory.
- * Reads YAML frontmatter (name, description) from each SKILL.md and produces
- * a markdown table grouped by Core Pipeline Skills vs Library Skills.
- *
- * @param {Array<{name: string, absolutePath: string}>} skillDirs
- * @returns {string} Markdown content for skills-index.md
- */
-async function generateSkillsIndex(skillDirs) {
-  const matter = (await import('gray-matter')).default;
-  const coreNames = getCoreSkillNames();
-
-  const coreSkills = [];
-  const librarySkills = [];
-
-  for (const { name, absolutePath } of skillDirs) {
-    const skillMdPath = path.join(absolutePath, 'SKILL.md');
-    let skillName = name;
-    let description = '';
-    try {
-      const content = await fs.readFile(skillMdPath, 'utf8');
-      const { data } = matter(content);
-      if (data.name) skillName = data.name;
-      if (data.description) {
-        // Collapse newlines (YAML block scalars) and escape pipe chars for markdown tables
-        const cleaned = data.description.replace(/[\r\n]+/g, ' ').replace(/\|/g, '/').trim();
-        description = cleaned.length > 120
-          ? cleaned.slice(0, 117) + '...'
-          : cleaned;
-      }
-    } catch {
-      // Skip skills with unreadable SKILL.md
-      continue;
-    }
-
-    const entry = { dirName: name, skillName, description };
-    if (coreNames.has(name)) {
-      coreSkills.push(entry);
-    } else {
-      librarySkills.push(entry);
-    }
-  }
-
-  coreSkills.sort((a, b) => a.dirName.localeCompare(b.dirName));
-  librarySkills.sort((a, b) => a.dirName.localeCompare(b.dirName));
-
-  const lines = [
-    '# Skills Index',
-    '',
-    '> **Do NOT read all SKILL.md files at once.** Use this index to find the right skill, then read only that one.',
-    '',
-    '## Core Pipeline Skills',
-    '',
-    '| Skill | Path | Description |',
-    '|-------|------|-------------|',
-  ];
-  for (const s of coreSkills) {
-    lines.push(`| ${s.skillName} | \`.agents/skills/${s.dirName}/SKILL.md\` | ${s.description} |`);
-  }
-
-  lines.push('', '## Library Skills', '');
-  lines.push('| Skill | Path | Description |');
-  lines.push('|-------|------|-------------|');
-  for (const s of librarySkills) {
-    lines.push(`| ${s.skillName} | \`.agents/skills/library/${s.dirName}/SKILL.md\` | ${s.description} |`);
-  }
-
-  lines.push('');
-  return lines.join('\n');
-}
-
 async function ensureProjectSkillLinks(projectPath) {
   try {
     for (const dir of PROJECT_PIPELINE_FOLDERS) {
@@ -3254,80 +3248,36 @@ async function ensureProjectSkillLinks(projectPath) {
   }
 
   try {
-    const skillDirs = await collectSkillDirs(DRCLAW_SKILLS_DIR);
+    const userSkillsDir = getUserSkillsDir();
+    // Bundled skills and the user's own skills; a user skill wins on a name clash.
+    const skillDirs = await collectAllSkillDirs({ bundledDir: DRCLAW_SKILLS_DIR, userDir: userSkillsDir });
     if (skillDirs.length === 0) return;
 
-    // Warn about name collisions
-    const seen = new Map();
-    for (const skill of skillDirs) {
-      if (seen.has(skill.name)) {
-        console.warn(`[projects] Skill name collision: "${skill.name}" found at both ${seen.get(skill.name)} and ${skill.absolutePath}`);
-      } else {
-        seen.set(skill.name, skill.absolutePath);
-      }
+    const skillNames = skillDirs.map((skill) => skill.name);
+    let enabledNames;
+    try {
+      const { states } = await resolveProjectSkillStates({
+        skillNames,
+        skillsDir: DRCLAW_SKILLS_DIR,
+        userSkillNames: skillDirs.filter((skill) => skill.source === 'user').map((skill) => skill.name),
+        projectPath,
+      });
+      enabledNames = new Set(states.filter((state) => state.enabled).map((state) => state.name));
+    } catch (err) {
+      // Never unlink skills because the settings could not be read.
+      console.error('[projects] Failed to read skill defaults, linking every skill:', err.message);
+      enabledNames = new Set(skillNames);
     }
 
-    const coreNames = getCoreSkillNames();
-
-    for (const dir of PROJECT_SKILL_FOLDERS) {
-      const skillsSubdir = path.join(projectPath, dir, 'skills');
-      const isAgents = dir === '.agents';
-      try {
-        await fs.mkdir(skillsSubdir, { recursive: true });
-        if (isAgents) {
-          await fs.mkdir(path.join(skillsSubdir, 'library'), { recursive: true });
-        }
-      } catch (err) {
-        console.error(`[projects] Failed to create ${dir}/skills:`, err.message);
-        continue;
-      }
-
-      for (const { name, absolutePath } of skillDirs) {
-        // For .agents/: core skills at top level, library skills under library/
-        const linkPath = isAgents && !coreNames.has(name)
-          ? path.join(skillsSubdir, 'library', name)
-          : path.join(skillsSubdir, name);
-        try {
-          try {
-            await fs.unlink(linkPath);
-          } catch (_) {
-            // ignore if not exists or not a symlink
-          }
-          // Clean up stale top-level symlink when migrating library skills into library/
-          if (isAgents && !coreNames.has(name)) {
-            try { await fs.unlink(path.join(skillsSubdir, name)); } catch (_) {}
-          }
-          await fs.symlink(absolutePath, linkPath, 'dir');
-        } catch (err) {
-          console.error(`[projects] Failed to symlink ${name} in ${dir}/skills:`, err.message);
-        }
-      }
-
-      // Write the skills index for .agents/ so Codex can discover skills lazily
-      if (isAgents) {
-        try {
-          const indexContent = await generateSkillsIndex(skillDirs);
-          await fs.writeFile(path.join(skillsSubdir, 'skills-index.md'), indexContent, 'utf8');
-        } catch (err) {
-          console.error('[projects] Failed to write skills-index.md:', err.message);
-        }
-      }
-
-      // Symlink JSON config files from Dr. Claw root into each project skills folder
-      for (const jsonFile of ['skill-tag-mapping.json', 'stage-skill-map.json']) {
-        const srcJson = path.join(DRCLAW_SKILLS_DIR, jsonFile);
-        const destJson = path.join(skillsSubdir, jsonFile);
-        try {
-          await fs.access(srcJson);
-          try { await fs.unlink(destJson); } catch (_) {}
-          await fs.symlink(srcJson, destJson, 'file');
-        } catch (err) {
-          if (err.code !== 'ENOENT') {
-            console.error(`[projects] Failed to symlink ${jsonFile} in ${dir}/skills:`, err.message);
-          }
-        }
-      }
-    }
+    await syncProjectSkillLinks({
+      projectPath,
+      skillsRoot: DRCLAW_SKILLS_DIR,
+      skillsRoots: [userSkillsDir],
+      skillDirs,
+      enabledNames,
+      coreNames: readSkillManifest(DRCLAW_SKILLS_DIR).coreNames,
+      folders: PROJECT_SKILL_FOLDERS,
+    });
   } catch (err) {
     console.error('[projects] ensureProjectSkillLinks failed:', err.message);
   }
@@ -4182,23 +4132,24 @@ async function readCodexSessionIdFromHeader(filePath) {
   let sessionId = null;
   let seen = 0;
 
+  const inspectHeader = (line) => {
+    seen += 1;
+    try {
+      const entry = JSON.parse(line);
+      if (entry?.type === 'session_meta' && entry.payload?.id) {
+        sessionId = entry.payload.id;
+      }
+    } catch {
+      // A partial or malformed record cannot establish identity.
+    }
+    return !sessionId && seen < CODEX_HEADER_SCAN_LINES;
+  };
+
   try {
-    await readJsonlLinesFrom(filePath, 0, (line) => {
-      if (sessionId || seen >= CODEX_HEADER_SCAN_LINES) {
-        return false;
-      }
-      seen += 1;
-      try {
-        const entry = JSON.parse(line);
-        if (entry?.type === 'session_meta' && entry.payload?.id) {
-          sessionId = entry.payload.id;
-        }
-      } catch (_) {
-        // Skip malformed lines
-      }
-      return !sessionId && seen < CODEX_HEADER_SCAN_LINES;
-    });
-  } catch (_) {
+    const { trailingLine } = await readJsonlLinesFrom(filePath, 0, inspectHeader);
+    // An otherwise complete metadata-only file may lack a final newline.
+    if (trailingLine) inspectHeader(trailingLine);
+  } catch {
     return null;
   }
 
@@ -4554,6 +4505,192 @@ async function deleteCodexSession(sessionId) {
   }
 }
 
+const CONTENT_SEARCH_DEFAULT_LIMIT = 30;
+const CONTENT_SEARCH_MAX_LIMIT = 100;
+const CONTENT_SEARCH_TIME_BUDGET_MS = 4000;
+const CONTENT_SEARCH_MAX_FILE_BYTES = 16 * 1024 * 1024;
+const CONTENT_SEARCH_CONCURRENCY = 4;
+
+/** The projects the sidebar lists for this user, as `{ name, path }`. */
+async function listSearchableProjects(userId = null) {
+  const { projectDb } = await import('./database/db.js');
+  const config = await loadProjectConfig();
+  const visibleWorkspaceRoots = await getVisibleWorkspaceRoots(config._workspacesRoot || null);
+  const projects = [];
+
+  for (const dbEntry of projectDb.getAllProjects(userId || null)) {
+    const projectInfo = config[dbEntry.id];
+    if (isProjectTrashed(projectInfo, dbEntry) || isProjectSuppressed(dbEntry.id, config, projectInfo)) continue;
+    const projectPath = dbEntry.path || projectInfo?.originalPath || null;
+    if (!projectPath) continue;
+    const isManuallyAdded = Boolean(dbEntry.metadata?.manuallyAdded || projectInfo?.manuallyAdded);
+    if (!isManuallyAdded && !await isPathWithinWorkspaceRoots(projectPath, visibleWorkspaceRoots)) continue;
+    projects.push({ name: dbEntry.id, path: projectPath });
+  }
+
+  return projects;
+}
+
+async function statMtime(filePath) {
+  try {
+    return (await fs.stat(filePath)).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Every transcript file to search, newest first. Claude files are listed per
+ * project directory (one file may hold several sessions); the other providers
+ * are found through the session index.
+ */
+async function collectContentSearchFiles(projects) {
+  const { sessionDb } = await import('./database/db.js');
+  const files = [];
+  const seenPaths = new Set();
+  const addFile = (file) => {
+    if (file.mtime === null || seenPaths.has(file.filePath)) return;
+    seenPaths.add(file.filePath);
+    files.push(file);
+  };
+
+  const indexed = sessionDb.getSessionsByProjects(projects.map((project) => project.name));
+  const titles = new Map(indexed.map((session) => [`${session.provider}:${session.id}`, session.display_name || '']));
+
+  await mapWithConcurrency(projects, 6, async (project) => {
+    const claudeDirs = await resolveClaudeProjectDirs(project.name, project.path).catch(() => []);
+    for (const dir of claudeDirs) {
+      let names = [];
+      try {
+        names = await fs.readdir(dir);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        if (!name.endsWith('.jsonl') || name.startsWith('agent-')) continue;
+        const filePath = path.join(dir, name);
+        addFile({ provider: 'claude', projectName: project.name, filePath, sessionId: null, mtime: await statMtime(filePath) });
+      }
+    }
+
+    const codexSessions = await getCodexSessions(project.path, { limit: 0, projectName: project.name }).catch(() => []);
+    for (const session of codexSessions) {
+      if (!session.filePath) continue;
+      addFile({ provider: 'codex', projectName: project.name, filePath: session.filePath, sessionId: session.id, mtime: await statMtime(session.filePath) });
+    }
+  });
+
+  const homeDir = os.homedir();
+  for (const session of indexed) {
+    let filePath = null;
+    const isPlainId = /^[A-Za-z0-9._-]+$/.test(session.id) && !session.id.includes('..');
+    if (!isPlainId) continue;
+    if (session.provider === 'gemini') {
+      filePath = path.join(homeDir, '.gemini', 'sessions', `${session.id}.jsonl`);
+    } else if (session.provider === 'openrouter') {
+      filePath = path.join(homeDir, '.dr-claw', 'openrouter-sessions', `${session.id}.jsonl`);
+    } else if (session.provider === 'local') {
+      filePath = path.join(homeDir, '.dr-claw', 'localgpu-sessions', `${session.id}.jsonl`);
+    } else if (session.provider === 'nano') {
+      filePath = await findNanoSessionStoragePath(session.project_name, session.id);
+    }
+    if (!filePath) continue;
+    addFile({ provider: session.provider, projectName: session.project_name, filePath, sessionId: session.id, mtime: await statMtime(filePath) });
+  }
+
+  files.sort((a, b) => b.mtime - a.mtime);
+  return { files, titles };
+}
+
+async function scanContentSearchFile(file, terms, shouldStop) {
+  const acceptText = file.provider === 'codex' ? (text) => !isCodexSystemPromptContent(text) : undefined;
+
+  if (file.provider === 'nano') {
+    // Nano keeps one JSON document per session rather than JSONL.
+    const stats = await fs.stat(file.filePath);
+    if (stats.size > CONTENT_SEARCH_MAX_FILE_BYTES) return { results: [], truncated: true };
+    const data = JSON.parse(await fs.readFile(file.filePath, 'utf8'));
+    const snippet = matchMessages('nano', Array.isArray(data?.messages) ? data.messages : [], terms);
+    return { results: snippet === null ? [] : [{ sessionId: file.sessionId, snippet }], truncated: false };
+  }
+
+  const stats = await fs.stat(file.filePath);
+  const result = await scanJsonlTranscript(file.filePath, {
+    provider: file.provider,
+    terms,
+    sessionId: file.sessionId,
+    maxBytes: CONTENT_SEARCH_MAX_FILE_BYTES,
+    shouldStop,
+    acceptText,
+  });
+  return { ...result, truncated: result.truncated || stats.size > CONTENT_SEARCH_MAX_FILE_BYTES };
+}
+
+/**
+ * Search the text of the user's and assistant's messages in every session of
+ * the user's projects. Every word of `query` has to occur somewhere in the
+ * session (case-insensitive). Results are newest first.
+ *
+ * Bounded by a result limit and a time budget; `truncated` tells the caller
+ * that some transcripts (or the tail of a huge one) were not searched.
+ */
+async function searchSessionContent(query, { limit = CONTENT_SEARCH_DEFAULT_LIMIT, userId = null, signal = null, timeBudgetMs = CONTENT_SEARCH_TIME_BUDGET_MS } = {}) {
+  const terms = tokenizeSearchQuery(query);
+  const maxResults = Math.min(Math.max(1, Number.parseInt(limit, 10) || CONTENT_SEARCH_DEFAULT_LIMIT), CONTENT_SEARCH_MAX_LIMIT);
+  if (terms.length === 0) {
+    return { results: [], truncated: false };
+  }
+
+  const deadline = Date.now() + timeBudgetMs;
+  const results = [];
+  const seen = new Set();
+  let truncated = false;
+  const isOutOfTime = () => Boolean(signal?.aborted) || Date.now() > deadline;
+  const shouldStop = () => isOutOfTime() || results.length >= maxResults;
+
+  const projects = await listSearchableProjects(userId);
+  const { files, titles } = await collectContentSearchFiles(projects);
+
+  let next = 0;
+  const worker = async () => {
+    while (next < files.length) {
+      if (shouldStop()) {
+        truncated = truncated || isOutOfTime();
+        return;
+      }
+      const file = files[next++];
+      try {
+        const scanned = await scanContentSearchFile(file, terms, shouldStop);
+        truncated = truncated || scanned.truncated;
+        for (const match of scanned.results) {
+          const key = `${file.provider}:${match.sessionId}`;
+          if (seen.has(key) || results.length >= maxResults) continue;
+          seen.add(key);
+          const indexedTitle = titles.get(key) || '';
+          results.push({
+            projectName: file.projectName,
+            sessionId: match.sessionId,
+            provider: file.provider,
+            title: (indexedTitle && !isPlaceholderSessionName(file.provider, indexedTitle) ? indexedTitle : match.title) || indexedTitle,
+            snippet: match.snippet,
+            lastActivity: new Date(file.mtime).toISOString(),
+          });
+        }
+      } catch (error) {
+        console.warn(`[session-search] Skipping ${file.filePath}: ${error.message}`);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: CONTENT_SEARCH_CONCURRENCY }, worker));
+
+  if (next < files.length && !isOutOfTime()) {
+    // Stopped because the result limit was reached.
+    truncated = true;
+  }
+  results.sort((a, b) => b.lastActivity.localeCompare(a.lastActivity));
+  return { results, truncated };
+}
+
 // Get workspace root from project config
 async function getWorkspaceRootFromConfig() {
   const config = await loadProjectConfig();
@@ -4755,6 +4892,8 @@ export {
   extractProjectDirectory,
   resolveClaudeProjectDirs,
   clearProjectDirectoryCache,
+  warmClaudeProjectIndex,
+  flushClaudeCwdCache,
   projectsEvents,
   buildCodexSessionsIndex,
   resetCodexSessionFileCache,
@@ -4769,5 +4908,6 @@ export {
   reconcileLocalGPUSessionIndex,
   ensureProjectSkillLinks,
   getWorkspaceRootFromConfig,
+  searchSessionContent,
   setWorkspaceRootInConfig
 };

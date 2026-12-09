@@ -13,11 +13,13 @@
 export const CLAUDE_MODELS = {
   // Models in SDK format (what the actual SDK accepts)
   OPTIONS: [
+    { value: 'claude-fable-5-2', label: 'Fable 5.2' },
     { value: 'claude-fable-5-1', label: 'Fable 5.1' },
     { value: 'claude-fable-5-1[1m]', label: 'Fable 5.1 [1M]' },
     { value: 'claude-opus-5', label: 'Opus 5' },
     { value: 'claude-fable-5', label: 'Fable 5' },
     { value: 'claude-fable-5[1m]', label: 'Fable 5 [1M]' },
+    { value: 'claude-sonnet-5-5', label: 'Sonnet 5.5' },
     { value: 'sonnet', label: 'Sonnet' },
     { value: 'opus', label: 'Opus' },
     { value: 'haiku', label: 'Haiku' },

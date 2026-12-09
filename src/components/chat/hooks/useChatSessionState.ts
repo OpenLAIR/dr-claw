@@ -8,6 +8,8 @@ import type { ChatMessage, Provider, TokenBudget } from '../types/types';
 import type { Project, ProjectSession } from '../../../types/app';
 import { clearSessionTimerStart, readSessionTimerStart, safeLocalStorage } from '../utils/chatStorage';
 import { hydrateStoredChatMessages } from '../utils/chatMessages';
+import { decideSessionMessageLoad, isNewExternalMessageUpdate } from './chatSessionTransition';
+import type { DisplayedSession } from './chatSessionTransition';
 import {
   convertCursorSessionMessages,
   convertSessionMessages,
@@ -199,6 +201,14 @@ export function useChatSessionState({
     setPendingStatusValidationSessionId((previous) => (previous === sessionId ? null : previous));
   }, []);
 
+  // The session whose messages the view shows, and the socket they came over.
+  const displayedSessionRef = useRef<DisplayedSession | null>(null);
+  const handledExternalUpdateRef = useRef(externalMessageUpdate ?? 0);
+
+  // The session the view currently wants messages for. Responses for any other
+  // session (a slow load that finished after the user switched) are dropped.
+  const activeSessionLoadRef = useRef<string | null>(selectedSession?.id ?? null);
+
   const loadSessionMessages = useCallback(
     async (projectName: string, sessionId: string, loadMore = false, provider: Provider | string = 'claude') => {
       if (!projectName || !sessionId) {
@@ -236,6 +246,9 @@ export function useChatSessionState({
         }
 
         const data = await response.json();
+        if (isInitialLoad && activeSessionLoadRef.current !== sessionId) {
+          return [] as ChatMessage[];
+        }
         console.log('[DEBUG] Received session messages data:', data);
         if (isInitialLoad && data.tokenUsage) {
           setTokenBudget(data.tokenUsage);
@@ -442,6 +455,11 @@ export function useChatSessionState({
   }, [chatMessages.length, isLoadingSessionMessages, scrollToBottom]);
 
   useEffect(() => {
+    // Set when the selected session changes again (or the view unmounts) before
+    // an async load finishes, so a slow response for the previous session can't
+    // paint its messages into the newly selected (e.g. brand-new) session.
+    let cancelled = false;
+    activeSessionLoadRef.current = selectedSession?.id ?? null;
     const loadMessages = async () => {
       if (selectedSession && selectedProject) {
         const currentProvider = resolveSessionProviderForLoad(selectedSession, selectedProject) as Provider | string;
@@ -491,34 +509,42 @@ export function useChatSessionState({
           });
         }
 
+        setCurrentSessionId(selectedSession.id);
         if (currentProvider === 'cursor') {
-          setCurrentSessionId(selectedSession.id);
           sessionStorage.setItem('cursorSessionId', selectedSession.id);
+        }
 
-          if (!isSystemSessionChange) {
+        const decision = decideSessionMessageLoad({
+          selectedSessionId: selectedSession.id,
+          isSystemSessionChange,
+          displayed: displayedSessionRef.current,
+          ws,
+        });
+
+        if (decision === 'adopt') {
+          displayedSessionRef.current = { sessionId: selectedSession.id, ws };
+          setIsSystemSessionChange(false);
+        } else if (decision === 'load') {
+          if (currentProvider === 'cursor') {
             const projectPath = selectedProject.fullPath || selectedProject.path || '';
             const converted = await loadCursorSessionMessages(projectPath, selectedSession.id);
+            if (cancelled) return;
             setSessionMessages([]);
             setChatMessages(converted);
           } else {
-            setIsSystemSessionChange(false);
-          }
-        } else {
-          setCurrentSessionId(selectedSession.id);
-
-          if (!isSystemSessionChange) {
             const messages = await loadSessionMessages(
               selectedProject.name,
               selectedSession.id,
               false,
               currentProvider,
             );
+            if (cancelled) return;
             setSessionMessages(messages);
-          } else {
-            setIsSystemSessionChange(false);
           }
+          displayedSessionRef.current = { sessionId: selectedSession.id, ws };
         }
       } else {
+        displayedSessionRef.current = null;
         if (!isSystemSessionChange) {
           resetStreamingState();
           pendingViewSessionRef.current = null;
@@ -543,6 +569,9 @@ export function useChatSessionState({
     };
 
     loadMessages();
+    return () => {
+      cancelled = true;
+    };
   }, [
     // Intentionally exclude currentSessionId: this effect sets it and should not retrigger another full load.
     isSystemSessionChange,
@@ -558,9 +587,16 @@ export function useChatSessionState({
   ]);
 
   useEffect(() => {
-    if (!externalMessageUpdate || !selectedSession || !selectedProject) {
+    // Reload only when the counter moves. This effect also re-runs whenever the
+    // selected session object changes, and reloading then would overwrite
+    // messages that are still streaming in (e.g. a brand-new session's first turn).
+    if (!isNewExternalMessageUpdate(externalMessageUpdate, handledExternalUpdateRef.current)) {
       return;
     }
+    if (!selectedSession || !selectedProject) {
+      return;
+    }
+    handledExternalUpdateRef.current = externalMessageUpdate ?? 0;
 
     const reloadExternalMessages = async () => {
       try {

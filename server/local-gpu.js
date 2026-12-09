@@ -596,7 +596,7 @@ async function buildSystemPrompt(workingDir) {
 // Main entry point
 // ---------------------------------------------------------------------------
 
-export async function queryLocalGPU(command, options = {}, ws) {
+export async function queryLocalGPU(command, options = {}, ws, releaseTurn) {
   const {
     sessionId,
     cwd,
@@ -875,6 +875,7 @@ export async function queryLocalGPU(command, options = {}, ws) {
   } finally {
     const session = activeLocalGPUSessions.get(currentSessionId);
     if (session) session.status = 'completed';
+    releaseTurn?.();
 
     if (workingDirectory) {
       try {
