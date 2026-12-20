@@ -391,6 +391,9 @@ see [Sem and Weave MCP setup](docs/sem-weave-mcp.md).
 To publish research summaries or HTML reports from Claude sessions as shareable
 links without an API key, see [deed.page MCP setup](docs/deed-page-mcp.md).
 
+For read-only clinical calculators (WHO Asia-Pacific) and medical reference
+guidance without an API key, see [Health Vietnam MCP setup](docs/health-vietnam-mcp.md).
+
 ## OpenClaw Integration
 <details>
 <summary><span style="font-size: 1.17em; font-weight: 600;">Turn Dr. Claw into a mobile-ready, voice-friendly research secretary</span></summary>
